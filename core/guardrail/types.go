@@ -97,6 +97,8 @@ type RubricItemResult struct {
 	Weight    float64
 	MustHit   bool
 	Hit       bool
+	Credit    float64
+	NotAsked  bool
 	Evidence  string
 }
 

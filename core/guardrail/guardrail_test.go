@@ -107,6 +107,70 @@ func TestEvaluateRubricCodeFenceAndInvalidJSON(t *testing.T) {
 	}
 }
 
+func TestEvaluateRubricPartialCreditCountsButMustHitFails(t *testing.T) {
+	// seq1 是 MustHit，只给 0.5 部分分：Score 计入但 MustHit 仍判未通过。
+	raw := `{"items":[{"seq":1,"status":"partial","hit":false,"credit":0.5,"evidence":"部分命中"},{"seq":2,"status":"hit","hit":true,"credit":1.0},{"seq":3,"status":"hit","hit":true,"credit":1.0}],"feedback":"不错"}`
+	v, err := EvaluateRubric(testRubrics(), raw, 0.5)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// 权重 1,2,2：earned = 0.5*1 + 2 + 2 = 4.5 / 5 = 0.9
+	if v.Score < 0.89 || v.Score > 0.91 {
+		t.Fatalf("expected score ~0.9, got %v", v.Score)
+	}
+	if v.Passed {
+		t.Fatalf("partial must-hit must still force Passed=false: %+v", v)
+	}
+	if v.ItemResults[0].Credit != 0.5 || v.ItemResults[0].Hit {
+		t.Fatalf("expected credit 0.5 and hit false, got %+v", v.ItemResults[0])
+	}
+	if len(v.MissedMustHit) != 1 || v.MissedMustHit[0] != "指出沸点降低" {
+		t.Fatalf("unexpected missed must-hit: %v", v.MissedMustHit)
+	}
+	if v.HitCount != 2 || v.TotalCount != 3 {
+		t.Fatalf("unexpected counts: %+v", v)
+	}
+}
+
+func TestEvaluateRubricNotAskedExcludedWhenOthersEffective(t *testing.T) {
+	raw := `{"items":[{"seq":1,"status":"not_asked","not_asked":true,"evidence":"原题未问及"},{"seq":2,"status":"hit","hit":true,"credit":1.0},{"seq":3,"status":"hit","hit":true,"credit":1.0}],"feedback":"完整"}`
+	v, err := EvaluateRubric(testRubrics(), raw, 0.8)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !v.Passed || v.Score != 1 || v.HitCount != 2 || v.TotalCount != 2 {
+		t.Fatalf("expected pass with not_asked excluded, got %+v", v)
+	}
+	if !v.ItemResults[0].NotAsked || v.ItemResults[0].Hit {
+		t.Fatalf("not_asked item should be recorded as NotAsked=true, Hit=false: %+v", v.ItemResults[0])
+	}
+	if len(v.MissedMustHit) != 0 {
+		t.Fatalf("not_asked must-hit should be excluded from MissedMustHit: %v", v.MissedMustHit)
+	}
+}
+
+func TestEvaluateRubricAllNotAskedFailClosed(t *testing.T) {
+	raw := `{"items":[{"seq":1,"status":"not_asked","not_asked":true},{"seq":2,"status":"not_asked","not_asked":true},{"seq":3,"status":"not_asked","not_asked":true}],"feedback":"全都没问"}`
+	v, err := EvaluateRubric(testRubrics(), raw, 0.5)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if v.Passed || v.Score != 0 {
+		t.Fatalf("all not_asked must fail closed with score 0: %+v", v)
+	}
+	if v.TotalCount != 3 || v.HitCount != 0 {
+		t.Fatalf("expected full rubric count when fail-closed: %+v", v)
+	}
+	if len(v.MissedMustHit) != 1 || v.MissedMustHit[0] != "指出沸点降低" {
+		t.Fatalf("fail-closed must record missed must-hit: %v", v.MissedMustHit)
+	}
+	for _, it := range v.ItemResults {
+		if it.NotAsked {
+			t.Fatalf("not_asked flags must be ignored in fail-closed mode: %+v", it)
+		}
+	}
+}
+
 func TestCheckHintLeakCodeBlock(t *testing.T) {
 	g := New(DefaultConfig(), nil)
 	fenced := "```go\nfunc main() {}\n```"

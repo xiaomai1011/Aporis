@@ -373,7 +373,7 @@ func (t *Tutor) AskQuestion(ctx context.Context, req AskQuestionRequest) (AskQue
 	if err != nil {
 		return AskQuestionResult{}, err
 	}
-	userTurn := fmt.Sprintf("请针对知识点「%s」出 1 道紧扣原文的考察题。只输出题目本身，不要给出答案。", kp.Title)
+	userTurn := fmt.Sprintf("请针对知识点「%s」出一道自然、聚焦的考察题（2–4 句话，像一对一好老师一样直切重点）。只输出题目本身，不要给出答案。", kp.Title)
 	if s := strings.TrimSpace(kp.Summary); s != "" {
 		userTurn += "\n知识点摘要：" + s
 	}
@@ -386,11 +386,16 @@ func (t *Tutor) AskQuestion(ctx context.Context, req AskQuestionRequest) (AskQue
 			}
 			fmt.Fprintf(&rb, "- seq=%d%s: %s\n", r.Seq, flag, r.Criterion)
 		}
-		userTurn += "\n内部考察覆盖清单（你出的题必须明确引导学习者回答以下全部维度，尤其是 [必答] 项，绝不可漏问任何 [必答] 维度，也绝不可把具体标准答案/人名/年份/地点/结论直接写进题干）：\n" + rb.String()
+		userTurn += "\n内部考察覆盖清单（仅用于对齐考察范围，确保问题自然覆盖 [必答] 维度；绝不要原样抄成评分条文，也绝不把具体标准答案/人名/年份/地点/结论写进题干）：\n" + rb.String()
 	}
-	userTurn += "\n出题形式要求：优先出简答或概念阐释题，严禁使用 ASCII 下划线 ___ 出填空题；如需设置填空，请使用「（ ？ ）」占位。"
+	userTurn += "\n出题四条明示禁令：\n" +
+		"1. 严禁把 AI 自身的防幻觉规范转嫁给学习者——绝对禁止要求学习者标注原文页码/段落出处、标注「待核实」、按教材第 X 页原文回答或写「禁止推测」。\n" +
+		"2. 严禁输出「【简答题】」「【考察题】」「作答要求：1. 2. 3.」等僵硬公文模板。\n" +
+		"3. 严禁使用 ASCII 下划线 ___ 出填空题（如需填空请用「（ ？ ）」占位），也绝不泄露标准答案。\n" +
+		"4. 严禁在问题里直接叫学生翻第几页照抄（页码留给提示或反馈时由 AI 主动给出，保护主动回忆）。\n" +
+		"问法要求：根据知识类型自然采用对应的 Bloom 层次问法——概念/历史类问核心内容与意义，原理/算法类问因果机制或场景推演，对比类问核心差异与边界。"
 	ac, err := t.assembleKP(kp, chunks, weak, nil, userTurn, kp.Title,
-		"你是出题导师。每次只出一道聚焦当前知识点的考察题，不追加多题、不提前给答案。优先出简答或概念阐释题，严禁使用 ASCII 下划线 ___ 出填空题（如需填空请用「（ ？ ）」）。")
+		"你是出题导师。你是一名专业、亲切、直切重点的一对一学科老师。用 2–4 句自然人话直接抛出 1 个聚焦清晰的问题，绝不追加多题、绝不提前给答案。严禁把 AI 自身规范（标注页码/出处、标注待核实、禁止推测）转嫁给学习者，严禁「【简答题】」「作答要求 1/2/3」等公文模板，严禁使用 ASCII 下划线 ___ 出填空题（如需填空请用「（ ？ ）」），严禁叫学生翻第几页照抄。")
 	if err != nil {
 		return AskQuestionResult{}, err
 	}
@@ -504,10 +509,10 @@ func (t *Tutor) SubmitAnswer(ctx context.Context, req SubmitAnswerRequest) (Answ
 		}
 		fmt.Fprintf(&rb, "- seq=%d%s: %s\n", r.Seq, flag, r.Criterion)
 	}
-	userTurn := fmt.Sprintf("请依据评分细则逐条判断学习者回答是否命中，只输出 JSON 对象：{\"items\":[{\"seq\":1,\"criterion\":\"...\",\"hit\":true,\"evidence\":\"...\"}],\"feedback\":\"...\"}。\n判定要求：\n1. 结合对话历史中实际给出的考察题与评分细则逐条判定：只要学习者对题目所问核心要点表述准确（用原文原话或等价转述均可），即判 hit=true；若某条评分细则根本未被原题问及，请在 evidence 中注明并按宽容原则处理，不要因出题遗漏而冤枉学习者。\n2. 防泄题铁律：若学习者未通过，feedback 严禁直接写出标准答案全文（如具体人名、年份结论、完整标准答案），只允许指出缺了哪些思考维度以及应回看原文哪一页或哪一段。\n评分细则：\n%s\n学习者回答：%s",
+	userTurn := fmt.Sprintf("请依据评分细则逐条判断学习者回答是否命中，只输出 JSON 对象：{\"items\":[{\"seq\":1,\"criterion\":\"...\",\"status\":\"hit|partial|miss|not_asked\",\"hit\":true,\"credit\":1.0,\"not_asked\":false,\"evidence\":\"...\"}],\"feedback\":\"...\"}。\n评分原则：\n1. 语义等价优先：判断学习者是否理解并表达出核心意思——大白话转述、简洁要点、教材原话只要语义准确均判 status=\"hit\", hit=true, credit=1.0。\n2. 不扣题干已知前提与页码分：题干已经写出的年份/名称/背景，学习者不必重复；绝不因未写页码、出处或「待核实」扣分。\n3. 部分命中如实给分：答对核心意思但漏掉次要细节给 status=\"partial\", hit=false, credit=0.5；概念错、答非所问、空话套话或未答给 status=\"miss\", hit=false, credit=0.0，绝不放水。\n4. 严格对照历史考题防冤枉：结合对话历史中实际给出的考察题与评分细则逐条判定；若某条 Rubric 在原题中根本未被问到，标 status=\"not_asked\", not_asked=true 并在 evidence 中说明（严禁滥用 not_asked 跳过实际已问的条目）。\n5. 防泄题铁律：若学习者未通过，feedback 严禁直接写出标准答案全文（如具体人名、年份结论、完整标准答案），只允许指出缺了哪 1–2 个思考方向，以及可由 AI 主动提示应回看原文哪一页或哪一段。\n6. LearnLM 温暖人话反馈：用 2–3 句自然人话写 feedback——先具体肯定答对的部分；未通过时点出还缺哪 1–2 个思考方向（严禁泄题）；最后用一句自然温和的引导收尾。禁止写「结论：…依据：…下一步（一个动作）：…」等官僚八股模板。\n评分细则：\n%s\n学习者回答：%s",
 		rb.String(), strings.TrimSpace(req.Answer))
 	ac, err := t.assembleKP(kp, chunks, weak, req.History, userTurn, kp.Title+" "+req.Answer,
-		"你是客观评分员。只依据评分细则逐条判定命中情况，严格输出 JSON，不要放水。评分原则：1）结合对话历史中实际给出的考察题与评分细则逐条判定，只要学习者对题目所问核心要点表述准确（用原文原话或等价转述均可），即判 hit=true；若某条评分细则根本未被原题问及，请在 evidence 中注明并按宽容原则处理，不要因出题遗漏而冤枉学习者。2）防泄题铁律：若学习者未通过，feedback 严禁直接写出标准答案全文（如具体人名、年份结论、完整标准答案），只允许指出缺了哪些思考维度以及应回看原文哪一页或哪一段。")
+		"你是客观评分员，也是一名语义优先、公平防放水又温暖具体的一对一评分导师（Quizlet Smart Grading / ASAG 风格）。只依据评分细则逐条判定，严格输出 JSON。评分原则：1）语义等价优先：只要学习者理解并表达出核心意思，大白话转述、简洁要点、教材原话均判 status=\"hit\", hit=true, credit=1.0。2）不扣题干已知前提与页码分：题干已写出的年份/名称/背景不必重复，绝不因未写页码、出处或「待核实」扣分。3）部分命中如实给分：答对核心意思但漏掉次要细节给 status=\"partial\", hit=false, credit=0.5；答错、答非所问、空话套话或未答给 status=\"miss\", hit=false, credit=0.0，绝不放水。4）严格对照历史考题防冤枉：若某条 Rubric 在原题中根本未被问到，标 status=\"not_asked\", not_asked=true 并在 evidence 中说明，严禁滥用 not_asked 跳过实际已问条目。5）防泄题铁律：未通过时 feedback 严禁写出标准答案全文，只点出欠缺的思考方向。6）feedback 用 2–3 句温暖具体的人话：先肯定答对的部分，再指出还缺哪 1–2 个思考方向，最后自然引导收尾；禁止「结论：…依据：…下一步（一个动作）：…」八股模板。")
 	if err != nil {
 		return AnswerResult{}, err
 	}

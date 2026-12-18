@@ -1557,17 +1557,15 @@ func (s *AppState) buildContextHistory() []hctx.Turn {
 
 func formatVerdictBody(res pedagogy.AnswerResult) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Rubric 命中 %d/%d，得分 %.2f。\n", res.Verdict.HitCount, res.Verdict.TotalCount, res.Verdict.Score)
-	if len(res.Verdict.MissedMustHit) > 0 && res.Outcome.NewStatus != memory.StatusMastered {
-		fmt.Fprintf(&b, "尚有 %d 条必答要点未完整覆盖（可在右侧「Harness 透视」查看明细）。\n", len(res.Verdict.MissedMustHit))
-	}
-	fmt.Fprintf(&b, "掌握裁决：%s（原因：%s）。", masteryStatusLabel(res.Outcome.NewStatus), res.Outcome.Reason)
 	if feedback := strings.TrimSpace(res.Verdict.Feedback); feedback != "" {
-		b.WriteString("\n反馈：" + feedback)
+		b.WriteString(feedback)
+		b.WriteString("\n\n")
 	}
-	if res.WeaknessID != "" {
-		b.WriteString("\n已记录盲区 ID：" + res.WeaknessID)
+	fmt.Fprintf(&b, "要点命中 %d/%d（得分 %.0f%%）", res.Verdict.HitCount, res.Verdict.TotalCount, res.Verdict.Score*100)
+	if len(res.Verdict.MissedMustHit) > 0 && res.Outcome.NewStatus != memory.StatusMastered {
+		fmt.Fprintf(&b, "；尚有 %d 条必答要点未完整覆盖（可在右侧「Harness 透视」查看明细）", len(res.Verdict.MissedMustHit))
 	}
+	fmt.Fprintf(&b, "；裁决：%s（%s）。", masteryStatusLabel(res.Outcome.NewStatus), res.Outcome.Reason)
 	if res.ResolvedCount > 0 {
 		fmt.Fprintf(&b, "\n已归档解决 %d 条盲区。", res.ResolvedCount)
 	}

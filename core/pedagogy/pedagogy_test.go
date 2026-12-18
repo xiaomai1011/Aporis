@@ -454,7 +454,7 @@ func TestAskQuestionInjectsRubricCoverage(t *testing.T) {
 		}
 	}
 	prompt := userText.String()
-	for _, want := range []string{"指出气压随海拔升高而降低", "说明沸点随之降低", "[必答]", "内部考察覆盖清单", "严禁使用 ASCII 下划线"} {
+	for _, want := range []string{"指出气压随海拔升高而降低", "说明沸点随之降低", "[必答]", "内部考察覆盖清单", "严禁使用 ASCII 下划线", "禁止要求学习者标注原文页码/段落出处", "待核实", "僵硬公文模板", "严禁在问题里直接叫学生翻第几页"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("AskQuestion prompt missing %q: %s", want, prompt)
 		}
@@ -522,10 +522,31 @@ func TestSubmitAnswerPassesHistoryToProvider(t *testing.T) {
 		all.WriteString("\n")
 	}
 	text := all.String()
-	for _, want := range []string{"历史提问标记：请出题", "历史题目标记：为什么高原上水烧不开？", "结合对话历史中实际给出的考察题", "防泄题铁律"} {
+	for _, want := range []string{"历史提问标记：请出题", "历史题目标记：为什么高原上水烧不开？", "结合对话历史中实际给出的考察题", "防泄题铁律", "not_asked", "语义等价优先", "partial", "LearnLM 温暖人话反馈"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("SubmitAnswer provider prompt missing %q: %s", want, text)
 		}
+	}
+}
+
+func TestSubmitAnswerNotAskedEnablesMastery(t *testing.T) {
+	// 原题未问及第二条必答要点，模型标 not_asked；有效条目全部命中应判通过并独立掌握。
+	notAskedJSON := `{"items":[{"seq":1,"criterion":"指出气压随海拔升高而降低","status":"hit","hit":true,"credit":1.0,"evidence":"e1"},{"seq":2,"criterion":"说明沸点随之降低","status":"not_asked","hit":false,"credit":0,"not_asked":true,"evidence":"原题只问了气压变化"}],"feedback":"你准确抓住了气压随海拔升高的变化，很好。"}`
+	f := setup(t, llm.MockReply{Content: notAskedJSON})
+	res, err := f.tutor.SubmitAnswer(context.Background(), SubmitAnswerRequest{
+		SessionID: f.sessionID, KPID: f.kpID, Answer: "海拔越高大气压越低",
+	})
+	if err != nil {
+		t.Fatalf("SubmitAnswer: %v", err)
+	}
+	if !res.Verdict.Passed || res.Verdict.Score != 1 || res.Verdict.TotalCount != 1 {
+		t.Fatalf("expected passed with not_asked excluded: %+v", res.Verdict)
+	}
+	if !res.Verdict.ItemResults[1].NotAsked {
+		t.Fatalf("expected second item marked NotAsked: %+v", res.Verdict.ItemResults)
+	}
+	if res.Outcome.NewStatus != memory.StatusMastered || !res.Outcome.ResolveWeakness {
+		t.Fatalf("expected independent mastery outcome: %+v", res.Outcome)
 	}
 }
 

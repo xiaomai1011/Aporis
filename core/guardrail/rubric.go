@@ -11,10 +11,13 @@ import (
 const defaultPassThreshold = 0.80
 
 type rubricPayloadItem struct {
-	Seq       int    `json:"seq"`
-	Criterion string `json:"criterion"`
-	Hit       bool   `json:"hit"`
-	Evidence  string `json:"evidence"`
+	Seq       int      `json:"seq"`
+	Criterion string   `json:"criterion"`
+	Status    string   `json:"status,omitempty"`
+	Hit       bool     `json:"hit"`
+	Credit    *float64 `json:"credit,omitempty"`
+	NotAsked  bool     `json:"not_asked,omitempty"`
+	Evidence  string   `json:"evidence"`
 }
 
 type rubricPayload struct {
@@ -117,13 +120,12 @@ func EvaluateRubric(rubrics []memory.RubricItem, rawModelOutput string, threshol
 		Feedback:    payload.Feedback,
 		RawJSON:     jsonText,
 	}
-	var totalWeight, hitWeight float64
+	rawNotAsked := make([]bool, len(rubrics))
 	for i, r := range rubrics {
 		w := r.Weight
 		if w <= 0 {
 			w = 1.0
 		}
-		totalWeight += w
 		res := RubricItemResult{
 			Seq:       r.Seq,
 			Criterion: r.Criterion,
@@ -132,19 +134,74 @@ func EvaluateRubric(rubrics []memory.RubricItem, rawModelOutput string, threshol
 		}
 		if j := findItem(r, i); j >= 0 {
 			used[j] = true
-			res.Hit = payload.Items[j].Hit
-			res.Evidence = payload.Items[j].Evidence
-		}
-		if res.Hit {
-			hitWeight += w
-			verdict.HitCount++
-		} else if r.MustHit {
-			verdict.MissedMustHit = append(verdict.MissedMustHit, r.Criterion)
+			it := payload.Items[j]
+			res.Evidence = it.Evidence
+			if it.NotAsked || strings.EqualFold(strings.TrimSpace(it.Status), "not_asked") {
+				res.NotAsked = true
+				rawNotAsked[i] = true
+				res.Credit = 0.0
+				res.Hit = false
+			} else if it.Credit != nil {
+				switch {
+				case *it.Credit >= 0.99:
+					res.Credit, res.Hit = 1.0, true
+				case *it.Credit >= 0.40:
+					res.Credit, res.Hit = 0.5, false
+				default:
+					res.Credit, res.Hit = 0.0, false
+				}
+			} else {
+				switch strings.ToLower(strings.TrimSpace(it.Status)) {
+				case "hit":
+					res.Credit, res.Hit = 1.0, true
+				case "partial":
+					res.Credit, res.Hit = 0.5, false
+				case "miss":
+					res.Credit, res.Hit = 0.0, false
+				default:
+					if it.Hit {
+						res.Credit, res.Hit = 1.0, true
+					} else {
+						res.Credit, res.Hit = 0.0, false
+					}
+				}
+			}
 		}
 		verdict.ItemResults = append(verdict.ItemResults, res)
 	}
+
+	// Fail-Closed：若全部条目都被标为 not_asked，则忽略所有 not_asked 标记，按全量条目严格判 0 分。
+	effective := 0
+	for _, na := range rawNotAsked {
+		if !na {
+			effective++
+		}
+	}
+	ignoreNotAsked := effective == 0
+	if ignoreNotAsked {
+		effective = len(rubrics)
+	}
+	verdict.TotalCount = effective
+
+	var totalWeight, earnedWeight float64
+	for i := range verdict.ItemResults {
+		res := &verdict.ItemResults[i]
+		if ignoreNotAsked && res.NotAsked {
+			res.NotAsked = false
+		}
+		if res.NotAsked {
+			continue
+		}
+		totalWeight += res.Weight
+		earnedWeight += res.Credit * res.Weight
+		if res.Hit {
+			verdict.HitCount++
+		} else if res.MustHit {
+			verdict.MissedMustHit = append(verdict.MissedMustHit, res.Criterion)
+		}
+	}
 	if totalWeight > 0 {
-		verdict.Score = hitWeight / totalWeight
+		verdict.Score = earnedWeight / totalWeight
 	}
 	verdict.Passed = len(verdict.MissedMustHit) == 0 && verdict.Score >= threshold
 	return verdict, nil

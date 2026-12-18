@@ -755,23 +755,34 @@ func TestExtractPageNumber(t *testing.T) {
 
 func TestFormatVerdictBodyDoesNotLeakMissedAnswers(t *testing.T) {
 	secret := "标准答案：1950 年某人提出某测试"
+	feedback := "请补充缺失的思考维度并回看原文第 2 页。"
 	res := pedagogy.AnswerResult{
 		Verdict: guardrail.GradeVerdict{
 			Passed: false, Score: 0.33, HitCount: 1, TotalCount: 3,
 			MissedMustHit: []string{secret, "另一条标准答案全文"},
-			Feedback:      "请补充缺失的思考维度并回看原文第 2 页。",
+			Feedback:      feedback,
 		},
-		Outcome: pedagogy.MasteryOutcome{NewStatus: memory.StatusWeakness, Reason: "rubric_miss"},
+		Outcome:    pedagogy.MasteryOutcome{NewStatus: memory.StatusWeakness, Reason: "rubric_miss"},
+		WeaknessID: "9d01b0aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 	}
 	body := formatVerdictBody(res)
+	if !strings.HasPrefix(body, feedback) {
+		t.Fatalf("verdict body should lead with human feedback: %s", body)
+	}
 	if strings.Contains(body, secret) || strings.Contains(body, "另一条标准答案全文") {
 		t.Fatalf("verdict body leaked missed must-hit answers: %s", body)
+	}
+	if !strings.Contains(body, "要点命中 1/3（得分 33%）") {
+		t.Fatalf("verdict body missing score summary: %s", body)
 	}
 	if !strings.Contains(body, "尚有 2 条必答要点未完整覆盖") || !strings.Contains(body, "Harness 透视") {
 		t.Fatalf("verdict body missing guidance: %s", body)
 	}
-	if !strings.Contains(body, "掌握裁决：盲区（原因：rubric_miss）") || !strings.Contains(body, "反馈：") {
-		t.Fatalf("verdict body missing existing fields: %s", body)
+	if !strings.Contains(body, "裁决：盲区（rubric_miss）") {
+		t.Fatalf("verdict body missing reason code: %s", body)
+	}
+	if strings.Contains(body, "已记录盲区 ID：") || strings.Contains(body, res.WeaknessID) {
+		t.Fatalf("verdict body should not expose raw weakness UUID: %s", body)
 	}
 
 	mastered := res
