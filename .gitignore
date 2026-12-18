@@ -1,19 +1,13 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-build/
+# Go / MyGo 构建产物
+bin/
 dist/
-*.egg-info/
-.eggs/
-
-# 虚拟环境
-.venv/
-venv/
-env/
-ENV/
+build/
+*.exe
+*.test
+*.out
+*.dll
+*.so
+*.dylib
 
 # 环境变量与密钥（模型 API Key 等，严禁提交）
 .env
@@ -22,24 +16,32 @@ ENV/
 *.key
 secrets/
 
-# 数据库与运行产物
-*.sqlite
-*.sqlite3
+# 本地数据库、日志与运行数据（可能含学习记录）
+*.sqlite*
 *.db
-data/logs/
+*.log
+data/
+port.txt
 
-# 编辑器与系统
+# 导出与旧版未跟踪备份（防误提交）
+docs/exports/
+docs/G1_*
+docs/G2_*
+docs/G3_*
+docs/交接_*
+
+# Python 旧原型缓存（仅防误提交）
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# 编辑器、工具缓存与系统文件
 .idea/
 .vscode/
+.claude/
 .DS_Store
 Thumbs.db
-
-# 临时文件
 *.tmp
-*.log
-
-# 导出与本地备份（可能含参与者数据）
-docs/exports/
-data/backups/
-port.txt
-.pytest_cache/
