@@ -70,6 +70,8 @@ go test ./...
 - [插件开发契约（规则包与能力插件）](docs/plugin_protocol.md)
 - [护栏规则与量化评测](docs/guardrail_and_eval.md)
 - [出题与题目质检规范](docs/item_writing_guide.md)
+- [项目设计蓝图与实现演进](docs/design_plan.md)
+- [开发实录：核心问题、根因分析与工程解决方案](docs/lessons_and_troubleshooting.md)
 
 ## 旧版归档
 
