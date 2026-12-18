@@ -2,6 +2,7 @@ package pedagogy
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -563,5 +564,271 @@ func TestSubmitAnswerWithoutRubricFails(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "评分细则") {
 		t.Fatalf("expected missing rubric error, got %v", err)
+	}
+}
+
+func TestDecideMasteryWithRetryMatrix(t *testing.T) {
+	cases := []struct {
+		name    string
+		verdict guardrail.GradeVerdict
+		hint    int
+		gaveUp  bool
+		isRetry bool
+		status  memory.MasteryStatus
+		record  bool
+		resolve bool
+		reason  string
+	}{
+		{"independent pass", guardrail.GradeVerdict{Passed: true}, 0, false, false, memory.StatusMastered, false, true, "independent_mastery"},
+		{"pass with hint", guardrail.GradeVerdict{Passed: true}, 2, false, false, memory.StatusWeakness, true, false, "used_hint_L2"},
+		{"fail", guardrail.GradeVerdict{Passed: false}, 0, false, false, memory.StatusWeakness, true, false, "rubric_miss"},
+		{"retry pass", guardrail.GradeVerdict{Passed: true}, 0, false, true, memory.StatusWeakness, true, false, "passed_on_retry"},
+		{"retry fail", guardrail.GradeVerdict{Passed: false}, 0, false, true, memory.StatusWeakness, true, false, "rubric_miss"},
+		{"give up", guardrail.GradeVerdict{Passed: true}, 0, true, true, memory.StatusWeakness, true, false, "gave_up"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := DecideMasteryWithRetry(tc.verdict, tc.hint, tc.gaveUp, tc.isRetry)
+			if got.NewStatus != tc.status || got.RecordWeakness != tc.record || got.ResolveWeakness != tc.resolve || got.Reason != tc.reason {
+				t.Fatalf("unexpected outcome: %+v", got)
+			}
+		})
+	}
+}
+
+const checkQuestionJSON = `{"question_type":"recall","question":"1. 研讨会举办地是（ ？ ）。\n2. 首次举办年份是（ ？ ）。","check_items":[{"seq":1,"ask":"研讨会举办地","expected":"达特茅斯学院","must_hit":true},{"seq":2,"ask":"首次举办年份","expected":"1956年","must_hit":true}]}`
+
+func TestQuestionStreamFilterExtractsJSONQuestion(t *testing.T) {
+	raw := `{"question_type":"recall","question":"1. 会议\n2. \"引号\" 😀","check_items":[{"seq":1,"ask":"公开维度","expected":"SECRET_ANSWER","must_hit":true}]}`
+	var out strings.Builder
+	f := newQuestionStreamFilter(func(c llm.StreamChunk) error {
+		out.WriteString(c.Delta)
+		return nil
+	})
+	for i := 0; i < len(raw); i++ {
+		if err := f.onChunk(llm.StreamChunk{Delta: raw[i : i+1]}); err != nil {
+			t.Fatalf("onChunk: %v", err)
+		}
+	}
+	want := "1. 会议\n2. \"引号\" 😀"
+	if out.String() != want {
+		t.Fatalf("streamed = %q, want %q", out.String(), want)
+	}
+	if strings.Contains(out.String(), "{") || strings.Contains(out.String(), "SECRET_ANSWER") || strings.Contains(out.String(), "check_items") {
+		t.Fatalf("stream leaked raw JSON or answer: %q", out.String())
+	}
+
+	rawUnicode := "{\"question\":\"A " + "\\u4f1a\\u8bae" + " " + "\\ud83d\\ude00" + "\",\"check_items\":[{\"expected\":\"SECRET\"}]}"
+	var out2 strings.Builder
+	f2 := newQuestionStreamFilter(func(c llm.StreamChunk) error {
+		out2.WriteString(c.Delta)
+		return nil
+	})
+	for i := 0; i < len(rawUnicode); i++ {
+		if err := f2.onChunk(llm.StreamChunk{Delta: rawUnicode[i : i+1]}); err != nil {
+			t.Fatalf("onChunk unicode: %v", err)
+		}
+	}
+	if got, want := out2.String(), "A 会议 😀"; got != want {
+		t.Fatalf("unicode escape streamed = %q, want %q", got, want)
+	}
+}
+
+func TestQuestionStreamFilterPassesThroughPlainText(t *testing.T) {
+	var out strings.Builder
+	f := newQuestionStreamFilter(func(c llm.StreamChunk) error {
+		out.WriteString(c.Delta)
+		return nil
+	})
+	for _, part := range []string{"  问题：", "为什么高原上", "水烧不开？"} {
+		if err := f.onChunk(llm.StreamChunk{Delta: part}); err != nil {
+			t.Fatalf("onChunk: %v", err)
+		}
+	}
+	if got, want := out.String(), "  问题：为什么高原上水烧不开？"; got != want {
+		t.Fatalf("plain passthrough = %q, want %q", got, want)
+	}
+}
+
+func TestAskQuestionParsesJSONCheckItemsAndPersists(t *testing.T) {
+	f := setup(t, llm.MockReply{Content: checkQuestionJSON})
+	var streamed strings.Builder
+	res, err := f.tutor.AskQuestion(context.Background(), AskQuestionRequest{
+		SessionID: f.sessionID, KPID: f.kpID,
+		OnChunk: func(c llm.StreamChunk) error {
+			streamed.WriteString(c.Delta)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("AskQuestion: %v", err)
+	}
+	if res.QuestionType != "recall" || len(res.CheckItems) != 2 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if res.CheckItems[0].Ask != "研讨会举办地" || res.CheckItems[0].Expected != "达特茅斯学院" || !res.CheckItems[0].MustHit {
+		t.Fatalf("unexpected first check item: %+v", res.CheckItems[0])
+	}
+	if res.CheckItems[1].Seq != 2 || res.CheckItems[1].Ask != "首次举办年份" || res.CheckItems[1].Expected != "1956年" {
+		t.Fatalf("unexpected second check item: %+v", res.CheckItems[1])
+	}
+	if streamed.String() != res.Question {
+		t.Fatalf("stream mismatch: %q vs %q", streamed.String(), res.Question)
+	}
+	if strings.Contains(streamed.String(), "{") || strings.Contains(streamed.String(), "check_items") || strings.Contains(streamed.String(), "达特茅斯学院") {
+		t.Fatalf("stream leaked raw JSON or answer: %q", streamed.String())
+	}
+	if !strings.Contains(res.Question, "（ ？ ）") || strings.Contains(res.Question, "\\n") {
+		t.Fatalf("question not cleanly decoded: %q", res.Question)
+	}
+	calls := f.mock.Calls()
+	if len(calls) != 1 || calls[0].ResponseFormat == nil || calls[0].ResponseFormat.Type != "json_object" {
+		t.Fatalf("expected json_object response format, got %+v", calls)
+	}
+	events, err := f.store.ListEvents(f.sessionID, 0)
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	found := false
+	for _, ev := range events {
+		if ev.EventType != "ask_question" {
+			continue
+		}
+		var payload struct {
+			QuestionType string              `json:"question_type"`
+			CheckItems   []QuestionCheckItem `json:"check_items"`
+		}
+		if err := json.Unmarshal([]byte(ev.PayloadJSON), &payload); err != nil {
+			t.Fatalf("unmarshal event payload: %v", err)
+		}
+		if payload.QuestionType == "recall" && len(payload.CheckItems) == 2 && payload.CheckItems[0].Expected == "达特茅斯学院" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("ask_question event missing check_items: %+v", events)
+	}
+}
+
+func TestSubmitAnswerUsesCheckItemsAndRetryKeepsPassedSeqs(t *testing.T) {
+	firstGrade := `{"items":[{"seq":1,"criterion":"达特茅斯学院","status":"hit","hit":true,"credit":1.0,"evidence":"答对举办地"},{"seq":2,"criterion":"1956年","status":"miss","hit":false,"credit":0.0,"evidence":"未答年份"}],"feedback":"你答对了举办地，再想想首次举办年份。"}`
+	secondGrade := `{"items":[{"seq":2,"criterion":"1956年","status":"hit","hit":true,"credit":1.0,"evidence":"答对年份"}],"feedback":"补答正确。"}`
+	f := setup(t,
+		llm.MockReply{Content: checkQuestionJSON},
+		llm.MockReply{Content: firstGrade},
+		llm.MockReply{Content: secondGrade},
+	)
+	ctx := context.Background()
+	if _, err := f.tutor.AskQuestion(ctx, AskQuestionRequest{SessionID: f.sessionID, KPID: f.kpID}); err != nil {
+		t.Fatalf("AskQuestion: %v", err)
+	}
+
+	first, err := f.tutor.SubmitAnswer(ctx, SubmitAnswerRequest{
+		SessionID: f.sessionID, KPID: f.kpID, Answer: "达特茅斯学院",
+	})
+	if err != nil {
+		t.Fatalf("SubmitAnswer first: %v", err)
+	}
+	if first.Verdict.Passed || len(first.Verdict.ItemResults) != 2 {
+		t.Fatalf("unexpected first verdict: %+v", first.Verdict)
+	}
+	if first.Verdict.ItemResults[0].Ask != "研讨会举办地" || first.Verdict.ItemResults[1].Ask != "首次举办年份" {
+		t.Fatalf("Ask not filled from check items: %+v", first.Verdict.ItemResults)
+	}
+	if !first.CanRetry || first.IsRetry || len(first.PassedSeqs) != 1 || first.PassedSeqs[0] != 1 || len(first.MissedSeqs) != 1 || first.MissedSeqs[0] != 2 {
+		t.Fatalf("unexpected retry metadata: %+v", first)
+	}
+	if first.Outcome.Reason != "rubric_miss" || first.WeaknessID == "" {
+		t.Fatalf("unexpected first outcome: %+v", first.Outcome)
+	}
+	var firstGradeUser string
+	for i := len(f.mock.Calls()[1].Messages) - 1; i >= 0; i-- {
+		if f.mock.Calls()[1].Messages[i].Role != llm.RoleSystem {
+			firstGradeUser = f.mock.Calls()[1].Messages[i].TextContent()
+			break
+		}
+	}
+	for _, want := range []string{
+		"- seq=1 [必答]: 研讨会举办地｜参考答案：达特茅斯学院",
+		"- seq=2 [必答]: 首次举办年份｜参考答案：1956年",
+	} {
+		if !strings.Contains(firstGradeUser, want) {
+			t.Fatalf("首轮评分细则缺少维度与参考答案 %q: %s", want, firstGradeUser)
+		}
+	}
+
+	second, err := f.tutor.SubmitAnswer(ctx, SubmitAnswerRequest{
+		SessionID: f.sessionID, KPID: f.kpID, Answer: "1956年",
+		IsRetry: true, PassedSeqs: first.PassedSeqs,
+	})
+	if err != nil {
+		t.Fatalf("SubmitAnswer retry: %v", err)
+	}
+	calls := f.mock.Calls()
+	if len(calls) != 3 {
+		t.Fatalf("expected 3 model calls, got %d", len(calls))
+	}
+	var retryUser string
+	for i := len(calls[2].Messages) - 1; i >= 0; i-- {
+		if calls[2].Messages[i].Role != llm.RoleSystem {
+			retryUser = calls[2].Messages[i].TextContent()
+			break
+		}
+	}
+	if !strings.Contains(retryUser, "- seq=2 [必答]: 首次举办年份｜参考答案：1956年") || strings.Contains(retryUser, "- seq=1") {
+		t.Fatalf("retry should only grade pending seq=2: %s", retryUser)
+	}
+	if !strings.Contains(retryUser, "首轮已命中部分维度并由系统自动保留") || !strings.Contains(retryUser, "请在 feedback 中热情肯定其已补齐缺口") {
+		t.Fatalf("retry prompt missing preserved-dimension note: %s", retryUser)
+	}
+	if !second.Verdict.Passed || second.Outcome.NewStatus != memory.StatusWeakness || second.Outcome.Reason != "passed_on_retry" || !second.Outcome.RecordWeakness {
+		t.Fatalf("unexpected retry outcome: %+v verdict=%+v", second.Outcome, second.Verdict)
+	}
+	if len(second.Verdict.ItemResults) != 2 {
+		t.Fatalf("expected merged item results: %+v", second.Verdict.ItemResults)
+	}
+	kept := second.Verdict.ItemResults[0]
+	if !kept.Hit || kept.Credit != 1.0 || !strings.Contains(kept.Evidence, "首轮已命中") {
+		t.Fatalf("passed seq not deterministically kept: %+v", kept)
+	}
+	if second.CanRetry || !second.IsRetry || len(second.MissedSeqs) != 0 || len(second.PassedSeqs) != 2 {
+		t.Fatalf("unexpected retry metadata: %+v", second)
+	}
+	if second.WeaknessID != first.WeaknessID {
+		t.Fatalf("retry should reuse active weakness: first=%q second=%q", first.WeaknessID, second.WeaknessID)
+	}
+	active, err := f.store.ListWeaknesses(memory.WeaknessFilter{SessionID: f.sessionID, KPID: f.kpID, Status: memory.WeaknessActive})
+	if err != nil {
+		t.Fatalf("list weaknesses: %v", err)
+	}
+	if len(active) != 1 {
+		t.Fatalf("expected exactly 1 active weakness (no duplicate), got %d: %+v", len(active), active)
+	}
+	events := eventTypes(t, f.store, f.sessionID)
+	if events["ask_question"] != 1 || events["grade"] != 2 {
+		t.Fatalf("unexpected events: %v", events)
+	}
+}
+
+func TestSubmitAnswerExplicitCheckItemsOverrideRubrics(t *testing.T) {
+	f := setup(t, llm.MockReply{Content: `{"items":[{"seq":1,"criterion":"x","status":"hit","hit":true,"credit":1.0,"evidence":"e1"},{"seq":2,"criterion":"y","status":"hit","hit":true,"credit":1.0,"evidence":"e2"}],"feedback":"ok"}`})
+	res, err := f.tutor.SubmitAnswer(context.Background(), SubmitAnswerRequest{
+		SessionID: f.sessionID, KPID: f.kpID, Answer: "达特茅斯学院 1956 年",
+		CheckItems: []QuestionCheckItem{
+			{Seq: 1, Ask: "研讨会举办地", Expected: "达特茅斯学院", MustHit: true},
+			{Seq: 2, Ask: "首次举办年份", Expected: "1956年", MustHit: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SubmitAnswer: %v", err)
+	}
+	if !res.Verdict.Passed || res.Verdict.HitCount != 2 || res.Verdict.TotalCount != 2 {
+		t.Fatalf("unexpected verdict: %+v", res.Verdict)
+	}
+	if res.Verdict.ItemResults[0].Ask != "研讨会举办地" || res.Verdict.ItemResults[1].Ask != "首次举办年份" {
+		t.Fatalf("explicit check items Ask not applied: %+v", res.Verdict.ItemResults)
+	}
+	if res.Outcome.NewStatus != memory.StatusMastered || res.Outcome.Reason != "independent_mastery" {
+		t.Fatalf("unexpected outcome: %+v", res.Outcome)
 	}
 }

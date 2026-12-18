@@ -146,6 +146,12 @@ func (s *AppState) wbStageHeader(c *ui.Context, t *ui.Theme, kp memory.Knowledge
 				ui.Text(c, s.BusyLabel).FontSize(11).TextColor(t.Accent).Shrink(0).SingleLine()
 			case !hasKP:
 				ui.Text(c, "请在左侧选择一个考点").FontSize(11).TextColor(t.TextMuted).Shrink(0).SingleLine()
+			case s.PendingRetry:
+				if len(s.RetryPassedSeqs) > 0 {
+					wbPill(c, fmt.Sprintf("补答机会 · 已保留 %d 项 ✅", len(s.RetryPassedSeqs)), t.Warning)
+				} else {
+					wbPill(c, "补答机会（1 次）", t.Warning)
+				}
 			case s.CurrentHintLevel > 0:
 				wbPill(c, fmt.Sprintf("已用 L%d 提示", s.CurrentHintLevel), t.Warning)
 			default:
@@ -532,8 +538,12 @@ func (s *AppState) wbComposer(c *ui.Context, t *ui.Theme) {
 					}
 				})
 			} else {
+				answerPlaceholder := "输入你的理解与推导过程，系统将按隐藏 Rubric 客观判定…"
+				if s.PendingRetry {
+					answerPlaceholder = "直接针对上方 ❌ 项补答即可（已 ✅ 项自动保留，无需重打）…"
+				}
 				answer := ui.TextArea(c, &s.AnswerInput).
-					Placeholder("输入你的理解与推导过程，系统将按隐藏 Rubric 客观判定…").
+					Placeholder(answerPlaceholder).
 					Height(68).FillWidth()
 				answer.OnShortcut(ui.Ctrl, ui.KeyEnter, func() {
 					if !locked && strings.TrimSpace(s.AnswerInput) != "" {
@@ -559,6 +569,9 @@ func (s *AppState) wbComposer(c *ui.Context, t *ui.Theme) {
 				ui.Spacer(c)
 
 				submitLabel := "提交 ↑"
+				if !freeAsk && s.PendingRetry {
+					submitLabel = "提交补答 ↑"
+				}
 				canSubmit := !locked && strings.TrimSpace(s.AnswerInput) != ""
 				if freeAsk {
 					canSubmit = !s.Busy && strings.TrimSpace(s.FreeAskQuestion) != ""

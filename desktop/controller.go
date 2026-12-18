@@ -116,6 +116,9 @@ type AppState struct {
 	StreamingText    string
 	StreamingMD      markdown.Options
 	AnswerInput      string
+	ActiveCheckItems []pedagogy.QuestionCheckItem
+	PendingRetry     bool
+	RetryPassedSeqs  []int
 	FreeAskExcerpt   string
 	FreeAskQuestion  string
 	ShowAddKP        bool
@@ -1348,6 +1351,9 @@ func (s *AppState) SelectSource(sourceID string) {
 		return
 	}
 	s.ErrorBanner = ""
+	s.PendingRetry = false
+	s.RetryPassedSeqs = nil
+	s.ActiveCheckItems = nil
 	s.selectSourceInternal(sourceID, true)
 }
 
@@ -1377,6 +1383,9 @@ func (s *AppState) SelectKP(kpID string) {
 	s.ErrorBanner = ""
 	s.SelectedKPID = kpID
 	s.CurrentHintLevel = 0
+	s.PendingRetry = false
+	s.RetryPassedSeqs = nil
+	s.ActiveCheckItems = nil
 	s.scrollToChunk(kp.ChunkID)
 	if s.PDFFileAvailable {
 		s.JumpPDFPage(s.pdfPageForKP(kp))
@@ -1420,6 +1429,9 @@ func (s *AppState) AskQuestionAsync() {
 	s.StreamingText = ""
 	s.AnswerInput = ""
 	s.CurrentHintLevel = 0
+	s.PendingRetry = false
+	s.RetryPassedSeqs = nil
+	s.ActiveCheckItems = nil
 	s.launchOp("正在生成考察题…", func(h *engine.Harness, ctx context.Context) {
 		sessionID, ok := s.ensureSessionInWorker(h, sid, sourceID, title)
 		if !ok {
@@ -1443,6 +1455,9 @@ func (s *AppState) AskQuestionAsync() {
 		traces := h.RecentTraces(50)
 		s.postFinish(func() {
 			s.StreamingText = ""
+			s.ActiveCheckItems = append([]pedagogy.QuestionCheckItem(nil), res.CheckItems...)
+			s.PendingRetry = false
+			s.RetryPassedSeqs = nil
 			s.Messages = append(s.Messages, s.newMessage("tutor", "考察题", res.Question, "出题"))
 			s.Traces = traces
 			s.StatusBanner = "已生成考察题，请先独立作答。"
@@ -1557,9 +1572,45 @@ func (s *AppState) buildContextHistory() []hctx.Turn {
 
 func formatVerdictBody(res pedagogy.AnswerResult) string {
 	var b strings.Builder
-	if feedback := strings.TrimSpace(res.Verdict.Feedback); feedback != "" {
+	feedback := strings.TrimSpace(res.Verdict.Feedback)
+	if feedback != "" {
 		b.WriteString(feedback)
 		b.WriteString("\n\n")
+	}
+	if res.IsRetry && res.Outcome.Reason == "passed_on_retry" && !strings.Contains(feedback, "盲区") {
+		b.WriteString("补答全对！已为你记入盲区清单，方便后续复测拿独立掌握。\n\n")
+	}
+	hasAsk := false
+	for _, item := range res.Verdict.ItemResults {
+		if strings.TrimSpace(item.Ask) != "" {
+			hasAsk = true
+			break
+		}
+	}
+	if hasAsk {
+		for _, item := range res.Verdict.ItemResults {
+			if item.NotAsked {
+				continue
+			}
+			label := strings.TrimSpace(item.Ask)
+			if label == "" {
+				label = fmt.Sprintf("要点 %d", item.Seq)
+			}
+			switch {
+			case item.Hit && strings.Contains(item.Evidence, "首轮已命中"):
+				fmt.Fprintf(&b, "- ✅ %s（首轮已命中）\n", label)
+			case item.Hit:
+				fmt.Fprintf(&b, "- ✅ %s（已命中）\n", label)
+			case item.Credit >= 0.4:
+				fmt.Fprintf(&b, "- ◐ %s（部分命中，可再补全细节）\n", label)
+			default:
+				fmt.Fprintf(&b, "- ❌ %s（未完整答出）\n", label)
+			}
+		}
+		b.WriteString("\n")
+	}
+	if res.CanRetry {
+		b.WriteString("你可以直接针对上方 ❌ 项补答 1 次（已 ✅ 项自动保留，无需重打），或点下方 L1–L3 提示。\n\n")
 	}
 	fmt.Fprintf(&b, "要点命中 %d/%d（得分 %.0f%%）", res.Verdict.HitCount, res.Verdict.TotalCount, res.Verdict.Score*100)
 	if len(res.Verdict.MissedMustHit) > 0 && res.Outcome.NewStatus != memory.StatusMastered {
@@ -1599,8 +1650,15 @@ func (s *AppState) SubmitAnswerAsync() {
 	}
 	answer := strings.TrimSpace(s.AnswerInput)
 	history := s.buildContextHistory()
+	isRetry := s.PendingRetry
+	passedSeqs := append([]int(nil), s.RetryPassedSeqs...)
+	checkItems := append([]pedagogy.QuestionCheckItem(nil), s.ActiveCheckItems...)
 	if answer != "" {
-		s.Messages = append(s.Messages, s.newMessage("user", "我的作答", answer, ""))
+		userTitle := "我的作答"
+		if isRetry {
+			userTitle = "补答"
+		}
+		s.Messages = append(s.Messages, s.newMessage("user", userTitle, answer, ""))
 		s.AnswerInput = ""
 	}
 	hintLevel := s.CurrentHintLevel
@@ -1626,6 +1684,9 @@ func (s *AppState) SubmitAnswerAsync() {
 			Answer:        answer,
 			HintLevelUsed: hintLevel,
 			History:       history,
+			CheckItems:    checkItems,
+			IsRetry:       isRetry,
+			PassedSeqs:    passedSeqs,
 		})
 		if err != nil {
 			s.postFail("提交评分失败", err)
@@ -1634,6 +1695,12 @@ func (s *AppState) SubmitAnswerAsync() {
 		traces := h.RecentTraces(50)
 		s.postFinish(func() {
 			s.AnswerInput = ""
+			s.PendingRetry = res.CanRetry
+			if res.CanRetry {
+				s.RetryPassedSeqs = append([]int(nil), res.PassedSeqs...)
+			} else {
+				s.RetryPassedSeqs = nil
+			}
 			body := formatVerdictBody(res)
 			s.Messages = append(s.Messages, s.newMessage(
 				"verdict", "评分结果", body, masteryStatusLabel(res.Outcome.NewStatus)))
@@ -1641,8 +1708,12 @@ func (s *AppState) SubmitAnswerAsync() {
 			s.reloadKPsForSourceInternal(sourceID)
 			s.refreshWeaknessesInternal()
 			switch {
+			case res.Outcome.Reason == "passed_on_retry":
+				s.StatusBanner = "补答通过：已记入盲区清单，待后续复测拿独立掌握。"
 			case res.Outcome.NewStatus == memory.StatusMastered || res.Outcome.NewStatus == memory.StatusManualMastered:
 				s.StatusBanner = "评分通过：已独立掌握。"
+			case res.CanRetry:
+				s.StatusBanner = "评分完成：可针对 ❌ 项补答 1 次（已 ✅ 项自动保留）。"
 			case res.Outcome.RecordWeakness:
 				s.StatusBanner = "评分完成：已记入盲区（" + res.Outcome.Reason + "）。"
 			default:
@@ -1671,6 +1742,9 @@ func (s *AppState) GiveUpAsync() {
 	if s.ActiveSession != nil {
 		sid = s.ActiveSession.ID
 	}
+	s.PendingRetry = false
+	s.RetryPassedSeqs = nil
+	s.ActiveCheckItems = nil
 	s.launchOp("正在生成参考解析…", func(h *engine.Harness, ctx context.Context) {
 		sessionID, ok := s.ensureSessionInWorker(h, sid, sourceID, title)
 		if !ok {
@@ -1904,6 +1978,9 @@ func (s *AppState) StartWeaknessRetestAsync(weaknessID string) {
 		s.ErrorBanner = "盲区 ID 不能为空"
 		return
 	}
+	s.PendingRetry = false
+	s.RetryPassedSeqs = nil
+	s.ActiveCheckItems = nil
 	s.launchOp("正在开启专项复测…", func(h *engine.Harness, ctx context.Context) {
 		sess, err := h.StartWeaknessRetest(ctx, weaknessID)
 		if err != nil {
@@ -1932,6 +2009,9 @@ func (s *AppState) StartWeaknessRetestAsync(weaknessID string) {
 			s.CurrentHintLevel = 0
 			s.AnswerInput = ""
 			s.StreamingText = ""
+			s.PendingRetry = false
+			s.RetryPassedSeqs = nil
+			s.ActiveCheckItems = nil
 			s.FreeAskExcerpt = ""
 			s.FreeAskQuestion = ""
 			s.rebuildSourceEditor(source, chunks, s.sourceImages[sourceID])
@@ -1970,6 +2050,9 @@ func (s *AppState) StartWeaknessRetestAsync(weaknessID string) {
 		traces := h.RecentTraces(50)
 		s.postFinish(func() {
 			s.StreamingText = ""
+			s.ActiveCheckItems = append([]pedagogy.QuestionCheckItem(nil), res.CheckItems...)
+			s.PendingRetry = false
+			s.RetryPassedSeqs = nil
 			s.Messages = append(s.Messages, s.newMessage("tutor", "专项复测题", res.Question, "复测"))
 			s.Traces = traces
 			s.StatusBanner = "专项复测已就绪：请在不看提示的情况下独立作答。"

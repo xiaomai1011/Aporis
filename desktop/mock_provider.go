@@ -323,6 +323,19 @@ func mockExtractResponse(req llm.Request) string {
 	return string(data)
 }
 
+type mockQuestionCheckItem struct {
+	Seq      int    `json:"seq"`
+	Ask      string `json:"ask"`
+	Expected string `json:"expected"`
+	MustHit  bool   `json:"must_hit"`
+}
+
+type mockQuestionPayload struct {
+	QuestionType string                  `json:"question_type"`
+	Question     string                  `json:"question"`
+	CheckItems   []mockQuestionCheckItem `json:"check_items"`
+}
+
 func mockQuestionResponse(req llm.Request) string {
 	user := mockLastUserText(req)
 	title := "当前知识点"
@@ -331,7 +344,19 @@ func mockQuestionResponse(req llm.Request) string {
 	} else if m := mockBracketRe.FindStringSubmatch(user); len(m) == 2 {
 		title = strings.TrimSpace(m[1])
 	}
-	return fmt.Sprintf("请结合原文，用自己的话说明「%s」的核心要点，并举例说明它在实际场景中的作用。", title)
+	payload := mockQuestionPayload{
+		QuestionType: "recall",
+		Question:     fmt.Sprintf("1. 请说明「%s」的核心机制是（ ？ ）。\n2. 它在实际场景中的关键作用是（ ？ ）。", title),
+		CheckItems: []mockQuestionCheckItem{
+			{Seq: 1, Ask: "核心机制", Expected: fmt.Sprintf("围绕「%s」的核心机制与关键条件", title), MustHit: true},
+			{Seq: 2, Ask: "实际作用", Expected: fmt.Sprintf("结合原文说明「%s」在实际场景中的关键作用", title), MustHit: true},
+		},
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Sprintf(`{"question_type":"recall","question":"请说明「%s」的核心机制是（ ？ ）。","check_items":[]}`, title)
+	}
+	return string(data)
 }
 
 func mockHintResponse(req llm.Request) string {
@@ -376,6 +401,7 @@ func mockGradeResponse(req llm.Request) string {
 	runes := utf8.RuneCountInString(trimmed)
 	miss := trimmed == "" || runes < 6 ||
 		strings.Contains(trimmed, "不知道") || strings.Contains(trimmed, "不会")
+	partial := strings.Contains(trimmed, "只答第一点")
 
 	type gradeItem struct {
 		Seq       int    `json:"seq"`
@@ -389,16 +415,25 @@ func mockGradeResponse(req llm.Request) string {
 	}
 	items := make([]gradeItem, 0, len(seqs))
 	for _, seq := range seqs {
-		it := gradeItem{Seq: seq, Criterion: "", Hit: !miss}
-		if miss {
-			it.Evidence = "回答为空、过短或明确表示不会，未命中该要点。"
-		} else {
-			it.Evidence = "回答覆盖了该评分要点。"
+		hit := !miss
+		evidence := "回答覆盖了该评分要点。"
+		switch {
+		case partial && seq == 1:
+			hit = true
+			evidence = "回答覆盖了第一项要点。"
+		case partial:
+			hit = false
+			evidence = "回答未覆盖该项要点。"
+		case miss:
+			hit = false
+			evidence = "回答为空、过短或明确表示不会，未命中该要点。"
 		}
-		items = append(items, it)
+		items = append(items, gradeItem{Seq: seq, Criterion: "", Hit: hit, Evidence: evidence})
 	}
 	feedback := "回答覆盖了主要评分要点。"
-	if miss {
+	if partial {
+		feedback = "你答对了第一项要点，其余要点还可以继续补全。"
+	} else if miss {
 		feedback = "回答未命中核心要点，建议回到原文重新梳理后再试。"
 	}
 	data, err := json.Marshal(gradePayload{Items: items, Feedback: feedback})

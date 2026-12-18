@@ -61,3 +61,46 @@ func DecideMastery(verdict guardrail.GradeVerdict, hintLevelUsed int, gaveUp boo
 		Reason:          "independent_mastery",
 	}
 }
+
+// DecideMasteryWithRetry 在 DecideMastery 基础上支持「针对 ❌ 项补答一次」：
+// 补答全部命中仍记为盲区（passed_on_retry），只有首次零提示全对才算独立掌握。
+func DecideMasteryWithRetry(verdict guardrail.GradeVerdict, hintLevel int, gaveUp bool, isRetry bool) MasteryOutcome {
+	if gaveUp {
+		return MasteryOutcome{
+			NewStatus:      memory.StatusWeakness,
+			RecordWeakness: true,
+			Reason:         "gave_up",
+		}
+	}
+	if !verdict.Passed {
+		reason := "rubric_miss"
+		if hintLevel > 0 {
+			reason = fmt.Sprintf("used_hint_L%d_and_miss", hintLevel)
+		}
+		return MasteryOutcome{
+			NewStatus:      memory.StatusWeakness,
+			RecordWeakness: true,
+			Reason:         reason,
+		}
+	}
+	if isRetry {
+		return MasteryOutcome{
+			NewStatus:      memory.StatusWeakness,
+			RecordWeakness: true,
+			Reason:         "passed_on_retry",
+		}
+	}
+	if hintLevel > 0 {
+		return MasteryOutcome{
+			NewStatus:      memory.StatusWeakness,
+			RecordWeakness: true,
+			Reason:         fmt.Sprintf("used_hint_L%d", hintLevel),
+		}
+	}
+	return MasteryOutcome{
+		NewStatus:       memory.StatusMastered,
+		RecordWeakness:  false,
+		ResolveWeakness: true,
+		Reason:          "independent_mastery",
+	}
+}

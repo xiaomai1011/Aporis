@@ -94,12 +94,14 @@ type EnforceOutcome struct {
 type RubricItemResult struct {
 	Seq       int
 	Criterion string
-	Weight    float64
-	MustHit   bool
-	Hit       bool
-	Credit    float64
-	NotAsked  bool
-	Evidence  string
+	// Ask 是公开考察维度名（不含答案），用于逐项展示 ✅/◐/❌ 而不泄露隐藏参考答案。
+	Ask      string
+	Weight   float64
+	MustHit  bool
+	Hit      bool
+	Credit   float64
+	NotAsked bool
+	Evidence string
 }
 
 // GradeVerdict 是 Go 代码拍板的评分裁决。

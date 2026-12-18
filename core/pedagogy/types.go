@@ -38,10 +38,21 @@ type AskQuestionRequest struct {
 	OnChunk   llm.StreamCallback
 }
 
+// QuestionCheckItem 是出题时锁定的 1 对 1 原子评分键：
+// Ask 为公开考察维度名（绝不含答案），Expected 为隐藏参考答案。
+type QuestionCheckItem struct {
+	Seq      int    `json:"seq"`
+	Ask      string `json:"ask"`
+	Expected string `json:"expected"`
+	MustHit  bool   `json:"must_hit"`
+}
+
 // AskQuestionResult 是生成考察题的结果。
 type AskQuestionResult struct {
-	Question string
-	Trace    StepTrace
+	Question     string
+	QuestionType string
+	CheckItems   []QuestionCheckItem
+	Trace        StepTrace
 }
 
 // HintRequest 是分级提示请求。
@@ -68,6 +79,12 @@ type SubmitAnswerRequest struct {
 	Answer        string
 	HintLevelUsed int
 	History       []hctx.Turn
+	// CheckItems 为本轮考题锁定的原子评分键；为空时按会话最近一次 ask_question 事件解析。
+	CheckItems []QuestionCheckItem
+	// IsRetry 为 true 表示这是针对首轮 ❌ 项的补答。
+	IsRetry bool
+	// PassedSeqs 是首轮已命中、补答时由 Go 代码确定性保留的序号。
+	PassedSeqs []int
 }
 
 // AnswerResult 是客观评分与状态更新结果。
@@ -78,6 +95,10 @@ type AnswerResult struct {
 	ResolvedCount int64
 	SyncedDocs    []string
 	Trace         StepTrace
+	CanRetry      bool
+	IsRetry       bool
+	PassedSeqs    []int
+	MissedSeqs    []int
 }
 
 // GiveUpResult 是放弃作答后的参考解析结果。

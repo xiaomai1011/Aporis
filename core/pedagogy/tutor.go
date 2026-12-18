@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	hctx "github.com/xiaomai1011/pedagogy-harness/core/context"
 	"github.com/xiaomai1011/pedagogy-harness/core/guardrail"
@@ -264,6 +265,430 @@ func sanitizeLineBlanks(line string) string {
 	return b.String()
 }
 
+// ---------- 出题 JSON 解析与流式题目提取 ----------
+
+type questionStreamState int
+
+const (
+	qStreamDetect questionStreamState = iota
+	qStreamSeekBrace
+	qStreamObject
+	qStreamQuestionValue
+	qStreamDone
+	qStreamPlain
+)
+
+// questionStreamFilter 在流式输出 JSON 题目时，实时提取顶层 "question" 字段的干净文本：
+// 纯文本旧格式（非 '{' 或 '`' 开头）直接透传；JSON 模式绝不向 UI 闪烁花括号或 check_items 答案。
+type questionStreamFilter struct {
+	emit  llm.StreamCallback
+	state questionStreamState
+
+	bufDeltas []string // 检测模式下的原始 delta 暂存（纯文本回退时逐条透传）
+
+	depth               int
+	awaitingKey         bool
+	inString            bool
+	escaped             bool
+	currentIsKey        bool
+	token               []byte
+	expectQuestionValue bool
+
+	inUnicode            bool
+	unicodeHex           []byte
+	pendingHighSurrogate rune
+
+	out []byte
+}
+
+func newQuestionStreamFilter(emit llm.StreamCallback) *questionStreamFilter {
+	return &questionStreamFilter{emit: emit, state: qStreamDetect}
+}
+
+func (f *questionStreamFilter) flushOut(force bool) error {
+	if len(f.out) == 0 {
+		return nil
+	}
+	i := 0
+	for i < len(f.out) {
+		if !force && !utf8.FullRune(f.out[i:]) {
+			break
+		}
+		_, size := utf8.DecodeRune(f.out[i:])
+		if size <= 0 {
+			break
+		}
+		i += size
+	}
+	if i == 0 {
+		return nil
+	}
+	delta := string(f.out[:i])
+	n := copy(f.out, f.out[i:])
+	f.out = f.out[:n]
+	return f.emit(llm.StreamChunk{Delta: delta})
+}
+
+func hexDigitValue(c byte) (int, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0'), true
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10, true
+	case c >= 'A' && c <= 'F':
+		return int(c-'A') + 10, true
+	}
+	return 0, false
+}
+
+func (f *questionStreamFilter) appendRune(r rune) {
+	f.out = append(f.out, string(r)...)
+}
+
+func (f *questionStreamFilter) flushPendingSurrogate() {
+	if f.pendingHighSurrogate != 0 {
+		f.appendRune(utf8.RuneError)
+		f.pendingHighSurrogate = 0
+	}
+}
+
+func (f *questionStreamFilter) onChunk(chunk llm.StreamChunk) error {
+	if chunk.Delta == "" {
+		if f.state == qStreamQuestionValue {
+			if err := f.flushOut(true); err != nil {
+				return err
+			}
+		}
+		return f.emit(chunk)
+	}
+	data := []byte(chunk.Delta)
+	switch f.state {
+	case qStreamDetect:
+		f.bufDeltas = append(f.bufDeltas, chunk.Delta)
+		joined := strings.Join(f.bufDeltas, "")
+		idx := -1
+		for i := 0; i < len(joined); i++ {
+			if joined[i] != ' ' && joined[i] != '\t' && joined[i] != '\n' && joined[i] != '\r' {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return nil
+		}
+		if joined[idx] == '{' || joined[idx] == '`' {
+			f.state = qStreamSeekBrace
+			deltas := f.bufDeltas
+			f.bufDeltas = nil
+			if err := f.process([]byte(strings.Join(deltas, ""))); err != nil {
+				return err
+			}
+			return f.flushOut(f.state == qStreamDone)
+		}
+		f.state = qStreamPlain
+		deltas := f.bufDeltas
+		f.bufDeltas = nil
+		for _, d := range deltas {
+			if err := f.emit(llm.StreamChunk{Delta: d}); err != nil {
+				return err
+			}
+		}
+		return nil
+	case qStreamPlain:
+		return f.emit(chunk)
+	default:
+		if err := f.process(data); err != nil {
+			return err
+		}
+		return f.flushOut(f.state == qStreamDone)
+	}
+}
+
+func (f *questionStreamFilter) process(data []byte) error {
+	for _, c := range data {
+		switch f.state {
+		case qStreamSeekBrace:
+			if c == '{' {
+				f.state = qStreamObject
+				f.depth = 1
+				f.awaitingKey = true
+			}
+		case qStreamObject:
+			f.processObjectByte(c)
+		case qStreamQuestionValue:
+			f.processQuestionByte(c)
+		case qStreamDone:
+			return nil
+		}
+	}
+	return nil
+}
+
+func (f *questionStreamFilter) processObjectByte(c byte) {
+	if f.inString {
+		if f.escaped {
+			f.escaped = false
+			if f.currentIsKey {
+				switch c {
+				case 'n':
+					f.token = append(f.token, '\n')
+				case 't':
+					f.token = append(f.token, '\t')
+				case 'r':
+					f.token = append(f.token, '\r')
+				default:
+					f.token = append(f.token, c)
+				}
+			}
+			return
+		}
+		if c == '\\' {
+			f.escaped = true
+			return
+		}
+		if c == '"' {
+			f.inString = false
+			if f.currentIsKey {
+				key := string(f.token)
+				f.currentIsKey = false
+				f.awaitingKey = false
+				if f.depth == 1 && key == "question" {
+					f.expectQuestionValue = true
+				}
+			}
+			return
+		}
+		if f.currentIsKey {
+			f.token = append(f.token, c)
+		}
+		return
+	}
+	switch c {
+	case ' ', '\t', '\n', '\r':
+		return
+	case '"':
+		if f.depth == 1 && f.expectQuestionValue {
+			f.expectQuestionValue = false
+			f.state = qStreamQuestionValue
+			f.escaped = false
+			f.inUnicode = false
+			f.pendingHighSurrogate = 0
+			return
+		}
+		f.inString = true
+		f.escaped = false
+		f.token = f.token[:0]
+		f.currentIsKey = f.awaitingKey && f.depth == 1
+		return
+	case '{', '[':
+		f.depth++
+		if f.depth > 1 {
+			f.expectQuestionValue = false
+		}
+	case '}', ']':
+		f.depth--
+		if f.depth <= 0 {
+			f.state = qStreamDone
+		}
+	case ',':
+		if f.depth == 1 {
+			f.awaitingKey = true
+		}
+		if f.expectQuestionValue {
+			f.expectQuestionValue = false
+		}
+	case ':':
+		// 保留 expectQuestionValue，等待值字符串起始引号。
+	default:
+		if f.expectQuestionValue {
+			f.expectQuestionValue = false
+		}
+	}
+}
+
+func (f *questionStreamFilter) processQuestionByte(c byte) {
+	if f.inUnicode {
+		if v, ok := hexDigitValue(c); ok {
+			f.unicodeHex = append(f.unicodeHex, byte(v))
+			if len(f.unicodeHex) == 4 {
+				code := rune(f.unicodeHex[0])<<12 | rune(f.unicodeHex[1])<<8 | rune(f.unicodeHex[2])<<4 | rune(f.unicodeHex[3])
+				f.unicodeHex = f.unicodeHex[:0]
+				f.inUnicode = false
+				switch {
+				case code >= 0xD800 && code <= 0xDBFF:
+					f.flushPendingSurrogate()
+					f.pendingHighSurrogate = code
+				case code >= 0xDC00 && code <= 0xDFFF:
+					if f.pendingHighSurrogate != 0 {
+						r := 0x10000 + ((f.pendingHighSurrogate - 0xD800) << 10) + (code - 0xDC00)
+						f.pendingHighSurrogate = 0
+						f.appendRune(r)
+					} else {
+						f.appendRune(utf8.RuneError)
+					}
+				default:
+					f.flushPendingSurrogate()
+					f.appendRune(code)
+				}
+			}
+		} else {
+			// 非法十六进制：回退输出替换符并结束转义。
+			f.inUnicode = false
+			f.unicodeHex = f.unicodeHex[:0]
+			f.flushPendingSurrogate()
+			f.appendRune(utf8.RuneError)
+		}
+		return
+	}
+	if f.escaped {
+		f.escaped = false
+		switch c {
+		case '"':
+			f.appendRune('"')
+		case '\\':
+			f.appendRune('\\')
+		case '/':
+			f.appendRune('/')
+		case 'b':
+			f.appendRune('\b')
+		case 'f':
+			f.appendRune('\f')
+		case 'n':
+			f.appendRune('\n')
+		case 'r':
+			f.appendRune('\r')
+		case 't':
+			f.appendRune('\t')
+		case 'u':
+			f.inUnicode = true
+			f.unicodeHex = f.unicodeHex[:0]
+		default:
+			f.flushPendingSurrogate()
+			f.appendRune(rune(c))
+		}
+		return
+	}
+	switch c {
+	case '\\':
+		f.escaped = true
+	case '"':
+		f.flushPendingSurrogate()
+		f.state = qStreamDone
+	default:
+		f.flushPendingSurrogate()
+		f.out = append(f.out, c)
+	}
+}
+
+type generatedQuestionPayload struct {
+	QuestionType string              `json:"question_type"`
+	Question     string              `json:"question"`
+	CheckItems   []QuestionCheckItem `json:"check_items"`
+}
+
+// extractFirstJSONObject 从模型输出中提取首个 JSON 对象，兼容 markdown 代码块与前后说明文字。
+func extractFirstJSONObject(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("模型输出为空")
+	}
+	start := strings.IndexByte(s, '{')
+	if start < 0 {
+		return "", errors.New("未找到 JSON 对象")
+	}
+	depth := 0
+	inStr := false
+	escaped := false
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return s[start : i+1], nil
+			}
+		}
+	}
+	return "", errors.New("JSON 对象未闭合")
+}
+
+func normalizeCheckItems(items []QuestionCheckItem) []QuestionCheckItem {
+	out := make([]QuestionCheckItem, 0, len(items))
+	for _, it := range items {
+		ask := strings.TrimSpace(it.Ask)
+		exp := strings.TrimSpace(it.Expected)
+		if ask == "" && exp == "" {
+			continue
+		}
+		if ask == "" {
+			ask = "要点"
+		}
+		out = append(out, QuestionCheckItem{
+			Seq:      len(out) + 1,
+			Ask:      ask,
+			Expected: exp,
+			MustHit:  it.MustHit,
+		})
+		if len(out) >= 5 {
+			break
+		}
+	}
+	if len(out) > 0 {
+		hasMust := false
+		for _, it := range out {
+			if it.MustHit {
+				hasMust = true
+				break
+			}
+		}
+		if !hasMust {
+			out[0].MustHit = true
+		}
+	}
+	return out
+}
+
+// parseGeneratedQuestion 解析出题模型返回的 JSON；解析失败或 question 为空时平滑回退为原始纯文本。
+func parseGeneratedQuestion(raw string) (qType, question string, items []QuestionCheckItem) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", nil
+	}
+	jsonText, err := extractFirstJSONObject(trimmed)
+	if err != nil {
+		return "", trimmed, nil
+	}
+	var payload generatedQuestionPayload
+	if err := json.Unmarshal([]byte(jsonText), &payload); err != nil {
+		return "", trimmed, nil
+	}
+	q := strings.TrimSpace(payload.Question)
+	if q == "" {
+		return "", trimmed, nil
+	}
+	t := strings.ToLower(strings.TrimSpace(payload.QuestionType))
+	if t != "recall" && t != "concept" {
+		t = "concept"
+	}
+	return t, q, normalizeCheckItems(payload.CheckItems)
+}
+
 func (t *Tutor) chat(ctx context.Context, msgs []llm.Message, temp float64, jsonMode bool) (string, error) {
 	req := llm.Request{Messages: msgs, Temperature: &temp}
 	if jsonMode {
@@ -342,6 +767,25 @@ func (t *Tutor) applyOutcome(kp memory.KnowledgePoint, outcome MasteryOutcome, s
 	if err := t.cfg.Store.UpdateKnowledgePointStatus(kp.ID, memory.StatusWeakness, false, outcome.Reason); err != nil {
 		return "", 0, nil, err
 	}
+	// 同一会话同一考点已有活跃盲区时复用其 ID，避免补答等场景重复插入盲区行。
+	if strings.TrimSpace(sessionID) != "" {
+		existing, err := t.cfg.Store.ListWeaknesses(memory.WeaknessFilter{
+			SessionID: sessionID, KPID: kp.ID, Status: memory.WeaknessActive,
+		})
+		if err != nil {
+			return "", 0, nil, err
+		}
+		if len(existing) > 0 {
+			path, err := t.syncSessionDoc(sessionID)
+			if err != nil {
+				return "", 0, nil, err
+			}
+			if path != "" {
+				synced = append(synced, path)
+			}
+			return existing[0].ID, 0, synced, nil
+		}
+	}
 	w, err := t.cfg.Store.RecordWeakness(memory.Weakness{
 		KPID: kp.ID, SessionID: sessionID, SourceID: kp.SourceID, Subject: kp.Subject,
 		Title: kp.Title, Reason: outcome.Reason, HintLevelUsed: hintLevel, GaveUp: gaveUp,
@@ -373,7 +817,7 @@ func (t *Tutor) AskQuestion(ctx context.Context, req AskQuestionRequest) (AskQue
 	if err != nil {
 		return AskQuestionResult{}, err
 	}
-	userTurn := fmt.Sprintf("请针对知识点「%s」出一道自然、聚焦的考察题（2–4 句话，像一对一好老师一样直切重点）。只输出题目本身，不要给出答案。", kp.Title)
+	userTurn := fmt.Sprintf("请针对知识点「%s」设计 1 道与题干严格 1 对 1 锁定的原子考察题。", kp.Title)
 	if s := strings.TrimSpace(kp.Summary); s != "" {
 		userTurn += "\n知识点摘要：" + s
 	}
@@ -393,35 +837,182 @@ func (t *Tutor) AskQuestion(ctx context.Context, req AskQuestionRequest) (AskQue
 		"2. 严禁输出「【简答题】」「【考察题】」「作答要求：1. 2. 3.」等僵硬公文模板。\n" +
 		"3. 严禁使用 ASCII 下划线 ___ 出填空题（如需填空请用「（ ？ ）」占位），也绝不泄露标准答案。\n" +
 		"4. 严禁在问题里直接叫学生翻第几页照抄（页码留给提示或反馈时由 AI 主动给出，保护主动回忆）。\n" +
-		"问法要求：根据知识类型自然采用对应的 Bloom 层次问法——概念/历史类问核心内容与意义，原理/算法类问因果机制或场景推演，对比类问核心差异与边界。"
+		"题型自动匹配与输出格式（必须严格遵守）：\n" +
+		"只输出一个 JSON 对象，不要输出任何额外解释：\n" +
+		`{"question_type":"recall|concept","question":"...","check_items":[{"seq":1,"ask":"公开维度名（不含答案）","expected":"隐藏参考答案","must_hit":true}]}` + "\n" +
+		"1. 记忆/时间线/定义/术语/关键事件类 → question_type=\"recall\"：直接上题、零废话开场，给出 1–2 条编号填空快问，用「（ ？ ）」标出 2–4 个清晰槽位；question 里有几个「（ ？ ）」，check_items 就必须严格一一对应这几个槽位。\n" +
+		"2. 原理/机制/算法/对比类 → question_type=\"concept\"：直接发问，用 1–2 句干净直问列出 1–3 个明确原子子点；check_items 严格一一对应这些子点。\n" +
+		"3. 100% 所问即所判：每条 check_item 必须严格 1 对 1 对应 question 中明确提问或挖空的原子点；严禁在 check_items 里偷塞题干没问到的点（题干没问举办地，就绝不能出现举办地条目）。\n" +
+		"4. ask 是公开考察维度名，绝不含答案；expected 是隐藏参考答案。严禁在 ask 里泄露答案，严禁编造原文切片未提及的事实。\n" +
+		"5. 严禁任何废话开场（如「咱们把目光放到…」）、公文模板（「【简答题】」「作答要求 1/2/3」）、ASCII 下划线 ___。"
 	ac, err := t.assembleKP(kp, chunks, weak, nil, userTurn, kp.Title,
-		"你是出题导师。你是一名专业、亲切、直切重点的一对一学科老师。用 2–4 句自然人话直接抛出 1 个聚焦清晰的问题，绝不追加多题、绝不提前给答案。严禁把 AI 自身规范（标注页码/出处、标注待核实、禁止推测）转嫁给学习者，严禁「【简答题】」「作答要求 1/2/3」等公文模板，严禁使用 ASCII 下划线 ___ 出填空题（如需填空请用「（ ？ ）」），严禁叫学生翻第几页照抄。")
+		"你是出题导师。你是一名专业、亲切、直切重点的一对一学科老师。根据知识点类型自动选择题型（recall 编号填空快问 / concept 聚焦短答），只输出 JSON 对象：{\"question_type\":\"recall|concept\",\"question\":\"...\",\"check_items\":[{\"seq\":1,\"ask\":\"公开维度名（不含答案）\",\"expected\":\"隐藏参考答案\",\"must_hit\":true}]}。check_items 必须与题干明确提问或挖空的原子点严格 1 对 1 对应，严禁塞入题干没问到的点，ask 绝不泄露答案，严禁编造原文切片未提及的事实。严禁任何废话开场（「咱们把目光放到…」）、公文模板（「【简答题】」「作答要求 1/2/3」）、ASCII 下划线 ___，严禁把 AI 自身规范（标注页码/出处、标注待核实、禁止推测）转嫁给学习者，严禁叫学生翻第几页照抄。")
 	if err != nil {
 		return AskQuestionResult{}, err
 	}
 	plugins := []string{"context", "llm"}
 	var content string
+	jsonFormat := &llm.ResponseFormat{Type: "json_object"}
 	if req.OnChunk != nil {
 		plugins = append(plugins, "stream")
 		temp := 0.3
-		resp, err := t.cfg.Provider.StreamChat(ctx, llm.Request{Messages: ac.Messages, Temperature: &temp}, req.OnChunk)
+		filter := newQuestionStreamFilter(req.OnChunk)
+		resp, err := t.cfg.Provider.StreamChat(ctx, llm.Request{
+			Messages: ac.Messages, Temperature: &temp, ResponseFormat: jsonFormat,
+		}, filter.onChunk)
 		if err != nil {
 			return AskQuestionResult{}, fmt.Errorf("生成考察题失败: %w", err)
 		}
 		content = resp.Content
-	} else if content, err = t.chat(ctx, ac.Messages, 0.3, false); err != nil {
+	} else if content, err = t.chat(ctx, ac.Messages, 0.3, true); err != nil {
 		return AskQuestionResult{}, fmt.Errorf("生成考察题失败: %w", err)
 	}
-	question := sanitizeMarkdownBlanks(strings.TrimSpace(content))
+	qType, question, checkItems := parseGeneratedQuestion(content)
+	question = sanitizeMarkdownBlanks(strings.TrimSpace(question))
 	if question == "" {
 		return AskQuestionResult{}, errors.New("模型返回的考察题为空")
 	}
 	if err := t.appendEvent(req.SessionID, kp.ID, "ask_question", map[string]any{
-		"question": question, "chunks": ac.SelectedChunkIDs,
+		"question": question, "question_type": qType, "check_items": checkItems, "chunks": ac.SelectedChunkIDs,
 	}); err != nil {
 		return AskQuestionResult{}, err
 	}
-	return AskQuestionResult{Question: question, Trace: traceOf("ask_question", plugins, ac, start)}, nil
+	return AskQuestionResult{
+		Question: question, QuestionType: qType, CheckItems: checkItems,
+		Trace: traceOf("ask_question", plugins, ac, start),
+	}, nil
+}
+
+// latestCheckItems 返回会话中某考点最近一次 ask_question 事件锁定的评分键。
+func (t *Tutor) latestCheckItems(sessionID, kpID string) []QuestionCheckItem {
+	items, err := t.resolveActiveCheckItems(sessionID, kpID, nil)
+	if err != nil {
+		return nil
+	}
+	return items
+}
+
+// resolveActiveCheckItems 解析本次考题的原子评分键：
+// 1) 显式传入的 req.CheckItems；2) 会话最近一条同考点 ask_question 事件的 check_items；3) nil 走静态 Rubric 兜底。
+func (t *Tutor) resolveActiveCheckItems(sessionID, kpID string, explicit []QuestionCheckItem) ([]QuestionCheckItem, error) {
+	if len(explicit) > 0 {
+		return normalizeCheckItems(explicit), nil
+	}
+	if strings.TrimSpace(sessionID) == "" {
+		return nil, nil
+	}
+	events, err := t.cfg.Store.ListEvents(sessionID, 0)
+	if err != nil {
+		return nil, err
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		ev := events[i]
+		if ev.EventType != "ask_question" {
+			continue
+		}
+		if strings.TrimSpace(kpID) != "" && ev.KPID != kpID {
+			continue
+		}
+		var payload struct {
+			CheckItems []QuestionCheckItem `json:"check_items"`
+		}
+		if err := json.Unmarshal([]byte(ev.PayloadJSON), &payload); err != nil {
+			return nil, nil
+		}
+		return normalizeCheckItems(payload.CheckItems), nil
+	}
+	return nil, nil
+}
+
+// mergeGradedVerdict 将补答首轮已命中项确定性合并回模型评分结果，并重新计算全部汇总字段。
+func mergeGradedVerdict(graded []memory.RubricItem, askBySeq map[int]string, modelVerdict guardrail.GradeVerdict, passedSet map[int]bool, threshold float64) guardrail.GradeVerdict {
+	if threshold <= 0 {
+		threshold = 0.80
+	}
+	bySeq := map[int]guardrail.RubricItemResult{}
+	byCrit := map[string]guardrail.RubricItemResult{}
+	for _, r := range modelVerdict.ItemResults {
+		if r.Seq != 0 {
+			bySeq[r.Seq] = r
+		}
+		if c := strings.TrimSpace(r.Criterion); c != "" {
+			byCrit[c] = r
+		}
+	}
+	out := guardrail.GradeVerdict{
+		Feedback:    modelVerdict.Feedback,
+		RawJSON:     modelVerdict.RawJSON,
+		ItemResults: make([]guardrail.RubricItemResult, 0, len(graded)),
+	}
+	rawNotAsked := make([]bool, len(graded))
+	for i, r := range graded {
+		w := r.Weight
+		if w <= 0 {
+			w = 1.0
+		}
+		if passedSet[r.Seq] {
+			out.ItemResults = append(out.ItemResults, guardrail.RubricItemResult{
+				Seq: r.Seq, Criterion: r.Criterion, Ask: askBySeq[r.Seq], Weight: w, MustHit: r.MustHit,
+				Hit: true, Credit: 1.0, Evidence: "首轮已命中（自动保留）",
+			})
+			continue
+		}
+		res, ok := bySeq[r.Seq]
+		if !ok {
+			if c := strings.TrimSpace(r.Criterion); c != "" {
+				res, ok = byCrit[c]
+			}
+		}
+		if !ok {
+			res = guardrail.RubricItemResult{Hit: false, Credit: 0}
+		}
+		res.Seq = r.Seq
+		res.Criterion = r.Criterion
+		res.Ask = askBySeq[r.Seq]
+		res.Weight = w
+		res.MustHit = r.MustHit
+		if res.NotAsked {
+			rawNotAsked[i] = true
+		}
+		out.ItemResults = append(out.ItemResults, res)
+	}
+	effective := 0
+	for _, na := range rawNotAsked {
+		if !na {
+			effective++
+		}
+	}
+	ignoreNotAsked := effective == 0
+	if ignoreNotAsked {
+		effective = len(graded)
+	}
+	out.TotalCount = effective
+	var totalWeight, earnedWeight float64
+	for i := range out.ItemResults {
+		res := &out.ItemResults[i]
+		if ignoreNotAsked && res.NotAsked {
+			res.NotAsked = false
+		}
+		if res.NotAsked {
+			continue
+		}
+		totalWeight += res.Weight
+		earnedWeight += res.Credit * res.Weight
+		if res.Hit {
+			out.HitCount++
+		} else if res.MustHit {
+			label := strings.TrimSpace(res.Ask)
+			if label == "" {
+				label = res.Criterion
+			}
+			out.MissedMustHit = append(out.MissedMustHit, label)
+		}
+	}
+	if totalWeight > 0 {
+		out.Score = earnedWeight / totalWeight
+	}
+	out.Passed = len(out.MissedMustHit) == 0 && out.Score >= threshold
+	return out
 }
 
 // RequestHint 生成分级提示并强制经过防泄题护栏。
@@ -455,8 +1046,14 @@ func (t *Tutor) RequestHint(ctx context.Context, req HintRequest) (HintResult, e
 	if candidate == "" {
 		return HintResult{}, errors.New("模型返回的提示为空")
 	}
+	hidden := hiddenAnswer(kp, rubrics)
+	for _, it := range t.latestCheckItems(req.SessionID, kp.ID) {
+		if e := strings.TrimSpace(it.Expected); e != "" {
+			hidden += "\n" + e
+		}
+	}
 	checkIn := guardrail.HintCheckInput{
-		Candidate: candidate, HintLevel: level, HiddenAnswer: hiddenAnswer(kp, rubrics),
+		Candidate: candidate, HintLevel: level, HiddenAnswer: hidden,
 		SourceExcerpt: sourceExcerpt(chunks, kp.ChunkID), SourceLocator: locatorFor(kp, chunks),
 		Keywords: keywordsFor(kp),
 	}
@@ -498,11 +1095,49 @@ func (t *Tutor) SubmitAnswer(ctx context.Context, req SubmitAnswerRequest) (Answ
 	if err != nil {
 		return AnswerResult{}, err
 	}
-	if len(rubrics) == 0 {
-		return AnswerResult{}, fmt.Errorf("知识点 %q 未配置评分细则，无法评估", kp.ID)
+	checkItems, err := t.resolveActiveCheckItems(req.SessionID, kp.ID, req.CheckItems)
+	if err != nil {
+		return AnswerResult{}, err
+	}
+	var graded []memory.RubricItem
+	askBySeq := map[int]string{}
+	if len(checkItems) > 0 {
+		for _, it := range checkItems {
+			ask := strings.TrimSpace(it.Ask)
+			expected := strings.TrimSpace(it.Expected)
+			crit := expected
+			switch {
+			case ask != "" && expected != "" && ask != expected:
+				crit = ask + "｜参考答案：" + expected
+			case crit == "":
+				crit = ask
+			}
+			graded = append(graded, memory.RubricItem{
+				Seq: it.Seq, Criterion: crit, Weight: 1.0, MustHit: it.MustHit,
+			})
+			askBySeq[it.Seq] = ask
+		}
+	} else {
+		if len(rubrics) == 0 {
+			return AnswerResult{}, fmt.Errorf("知识点 %q 未配置评分细则，无法评估", kp.ID)
+		}
+		graded = rubrics
+	}
+	passedSet := map[int]bool{}
+	if req.IsRetry {
+		for _, seq := range req.PassedSeqs {
+			passedSet[seq] = true
+		}
+	}
+	pending := make([]memory.RubricItem, 0, len(graded))
+	for _, r := range graded {
+		if passedSet[r.Seq] {
+			continue
+		}
+		pending = append(pending, r)
 	}
 	var rb strings.Builder
-	for _, r := range rubrics {
+	for _, r := range pending {
 		flag := ""
 		if r.MustHit {
 			flag = " [必答]"
@@ -511,32 +1146,59 @@ func (t *Tutor) SubmitAnswer(ctx context.Context, req SubmitAnswerRequest) (Answ
 	}
 	userTurn := fmt.Sprintf("请依据评分细则逐条判断学习者回答是否命中，只输出 JSON 对象：{\"items\":[{\"seq\":1,\"criterion\":\"...\",\"status\":\"hit|partial|miss|not_asked\",\"hit\":true,\"credit\":1.0,\"not_asked\":false,\"evidence\":\"...\"}],\"feedback\":\"...\"}。\n评分原则：\n1. 语义等价优先：判断学习者是否理解并表达出核心意思——大白话转述、简洁要点、教材原话只要语义准确均判 status=\"hit\", hit=true, credit=1.0。\n2. 不扣题干已知前提与页码分：题干已经写出的年份/名称/背景，学习者不必重复；绝不因未写页码、出处或「待核实」扣分。\n3. 部分命中如实给分：答对核心意思但漏掉次要细节给 status=\"partial\", hit=false, credit=0.5；概念错、答非所问、空话套话或未答给 status=\"miss\", hit=false, credit=0.0，绝不放水。\n4. 严格对照历史考题防冤枉：结合对话历史中实际给出的考察题与评分细则逐条判定；若某条 Rubric 在原题中根本未被问到，标 status=\"not_asked\", not_asked=true 并在 evidence 中说明（严禁滥用 not_asked 跳过实际已问的条目）。\n5. 防泄题铁律：若学习者未通过，feedback 严禁直接写出标准答案全文（如具体人名、年份结论、完整标准答案），只允许指出缺了哪 1–2 个思考方向，以及可由 AI 主动提示应回看原文哪一页或哪一段。\n6. LearnLM 温暖人话反馈：用 2–3 句自然人话写 feedback——先具体肯定答对的部分；未通过时点出还缺哪 1–2 个思考方向（严禁泄题）；最后用一句自然温和的引导收尾。禁止写「结论：…依据：…下一步（一个动作）：…」等官僚八股模板。\n评分细则：\n%s\n学习者回答：%s",
 		rb.String(), strings.TrimSpace(req.Answer))
+	if req.IsRetry && len(passedSet) > 0 {
+		userTurn = "（注：学习者首轮已命中部分维度并由系统自动保留，本次是针对下方剩余未命中项的补答，只需按下方剩余细则客观判断即可；若本次全部补答正确，请在 feedback 中热情肯定其已补齐缺口。）\n" + userTurn
+	}
 	ac, err := t.assembleKP(kp, chunks, weak, req.History, userTurn, kp.Title+" "+req.Answer,
 		"你是客观评分员，也是一名语义优先、公平防放水又温暖具体的一对一评分导师（Quizlet Smart Grading / ASAG 风格）。只依据评分细则逐条判定，严格输出 JSON。评分原则：1）语义等价优先：只要学习者理解并表达出核心意思，大白话转述、简洁要点、教材原话均判 status=\"hit\", hit=true, credit=1.0。2）不扣题干已知前提与页码分：题干已写出的年份/名称/背景不必重复，绝不因未写页码、出处或「待核实」扣分。3）部分命中如实给分：答对核心意思但漏掉次要细节给 status=\"partial\", hit=false, credit=0.5；答错、答非所问、空话套话或未答给 status=\"miss\", hit=false, credit=0.0，绝不放水。4）严格对照历史考题防冤枉：若某条 Rubric 在原题中根本未被问到，标 status=\"not_asked\", not_asked=true 并在 evidence 中说明，严禁滥用 not_asked 跳过实际已问条目。5）防泄题铁律：未通过时 feedback 严禁写出标准答案全文，只点出欠缺的思考方向。6）feedback 用 2–3 句温暖具体的人话：先肯定答对的部分，再指出还缺哪 1–2 个思考方向，最后自然引导收尾；禁止「结论：…依据：…下一步（一个动作）：…」八股模板。")
 	if err != nil {
 		return AnswerResult{}, err
 	}
-	raw, err := t.chat(ctx, ac.Messages, 0.0, true)
-	if err != nil {
-		return AnswerResult{}, fmt.Errorf("评分模型调用失败: %w", err)
+	var modelVerdict guardrail.GradeVerdict
+	if len(pending) > 0 {
+		raw, err := t.chat(ctx, ac.Messages, 0.0, true)
+		if err != nil {
+			return AnswerResult{}, fmt.Errorf("评分模型调用失败: %w", err)
+		}
+		modelVerdict, err = guardrail.EvaluateRubric(pending, raw, t.cfg.PassThreshold)
+		if err != nil {
+			return AnswerResult{}, fmt.Errorf("解析评分结果失败: %w", err)
+		}
 	}
-	verdict, err := guardrail.EvaluateRubric(rubrics, raw, t.cfg.PassThreshold)
-	if err != nil {
-		return AnswerResult{}, fmt.Errorf("解析评分结果失败: %w", err)
+	verdict := mergeGradedVerdict(graded, askBySeq, modelVerdict, passedSet, t.cfg.PassThreshold)
+	if len(pending) == 0 && strings.TrimSpace(verdict.Feedback) == "" {
+		verdict.Feedback = "补答全对！已为你记入盲区清单，方便后续复测拿独立掌握。"
 	}
-	outcome := DecideMastery(verdict, req.HintLevelUsed, false)
+	outcome := DecideMasteryWithRetry(verdict, req.HintLevelUsed, false, req.IsRetry)
 	weaknessID, resolved, synced, err := t.applyOutcome(kp, outcome, req.SessionID, req.HintLevelUsed, false)
 	if err != nil {
 		return AnswerResult{}, err
 	}
+	passedSeqs := make([]int, 0, len(verdict.ItemResults))
+	missedSeqs := make([]int, 0, len(verdict.ItemResults))
+	for _, r := range verdict.ItemResults {
+		if r.NotAsked {
+			continue
+		}
+		if r.Hit {
+			passedSeqs = append(passedSeqs, r.Seq)
+		} else {
+			missedSeqs = append(missedSeqs, r.Seq)
+		}
+	}
+	canRetry := !req.IsRetry && !verdict.Passed && len(missedSeqs) > 0
 	if err := t.appendEvent(req.SessionID, kp.ID, "grade", map[string]any{
 		"verdict": verdict, "outcome": outcome, "weakness_id": weaknessID, "resolved_count": resolved,
+		"is_retry": req.IsRetry, "can_retry": canRetry,
 	}); err != nil {
 		return AnswerResult{}, err
 	}
 	trace := traceOf("grade", []string{"context", "llm", "guardrail", "memory"}, ac, start)
 	trace.Verdict = &verdict
-	return AnswerResult{Verdict: verdict, Outcome: outcome, WeaknessID: weaknessID, ResolvedCount: resolved, SyncedDocs: synced, Trace: trace}, nil
+	return AnswerResult{
+		Verdict: verdict, Outcome: outcome, WeaknessID: weaknessID, ResolvedCount: resolved, SyncedDocs: synced, Trace: trace,
+		CanRetry: canRetry, IsRetry: req.IsRetry, PassedSeqs: passedSeqs, MissedSeqs: missedSeqs,
+	}, nil
 }
 
 // GiveUp 按硬规矩锁定为 weakness 并记入活跃盲区，同时返回简明参考解析。

@@ -950,3 +950,133 @@ func TestPDFPreviewImportAndKPPageSync(t *testing.T) {
 		t.Fatal("非 PDF 资料不应保持 PDFFileAvailable=true")
 	}
 }
+
+func TestFormatVerdictBodyRendersChecklistWithoutLeakingExpected(t *testing.T) {
+	res := pedagogy.AnswerResult{
+		Verdict: guardrail.GradeVerdict{
+			Passed: false, Score: 1.0 / 3.0, HitCount: 1, TotalCount: 3,
+			Feedback: "你答对了举办地，继续补全其余要点。",
+			ItemResults: []guardrail.RubricItemResult{
+				{Seq: 1, Ask: "研讨会举办地", Criterion: "达特茅斯学院", Hit: true, Credit: 1.0, MustHit: true},
+				{Seq: 2, Ask: "首次举办年份", Criterion: "1956年", Hit: false, Credit: 0.0, MustHit: true},
+				{Seq: 3, Ask: "会议主题", Criterion: "人工智能", Hit: false, Credit: 0.5, MustHit: false},
+			},
+		},
+		Outcome:  pedagogy.MasteryOutcome{NewStatus: memory.StatusWeakness, Reason: "rubric_miss", RecordWeakness: true},
+		CanRetry: true,
+	}
+	body := formatVerdictBody(res)
+	for _, want := range []string{
+		"- ✅ 研讨会举办地（已命中）",
+		"- ❌ 首次举办年份（未完整答出）",
+		"- ◐ 会议主题（部分命中，可再补全细节）",
+		"补答 1 次（已 ✅ 项自动保留，无需重打）",
+		"要点命中 1/3",
+		"裁决：盲区（rubric_miss）",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("verdict body missing %q: %s", want, body)
+		}
+	}
+	for _, leak := range []string{"达特茅斯学院", "1956年", "人工智能"} {
+		if strings.Contains(body, leak) {
+			t.Fatalf("verdict body leaked expected answer %q: %s", leak, body)
+		}
+	}
+
+	kept := res
+	kept.CanRetry = false
+	kept.IsRetry = true
+	kept.Outcome.Reason = "passed_on_retry"
+	kept.Verdict.ItemResults = []guardrail.RubricItemResult{
+		{Seq: 1, Ask: "研讨会举办地", Criterion: "达特茅斯学院", Hit: true, Credit: 1.0, Evidence: "首轮已命中（自动保留）", MustHit: true},
+		{Seq: 2, Ask: "首次举办年份", Criterion: "1956年", Hit: true, Credit: 1.0, MustHit: true},
+	}
+	keptBody := formatVerdictBody(kept)
+	if !strings.Contains(keptBody, "- ✅ 研讨会举办地（首轮已命中）") || !strings.Contains(keptBody, "补答全对") {
+		t.Fatalf("retry verdict body missing preserved mark/warm feedback: %s", keptBody)
+	}
+	if strings.Contains(keptBody, "达特茅斯学院") || strings.Contains(keptBody, "1956年") {
+		t.Fatalf("retry verdict body leaked expected answer: %s", keptBody)
+	}
+}
+
+func TestControllerRetryFlowPartialThenRetry(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+
+	st.LoadSampleMaterialAsync()
+	settle(st)
+	tcpKP, ok := findKPByTitle(st, "TCP")
+	if !ok {
+		t.Fatalf("未找到 TCP 考点: %+v", st.KnowledgePoints)
+	}
+	st.SelectKP(tcpKP.ID)
+	st.AskQuestionAsync()
+	settle(st)
+	if len(st.ActiveCheckItems) != 2 || st.PendingRetry {
+		t.Fatalf("出题后应锁定 check_items: items=%+v pending=%v", st.ActiveCheckItems, st.PendingRetry)
+	}
+	questionMsg := lastMessage(st)
+	if !strings.Contains(questionMsg.Body, "（ ？ ）") || strings.Contains(questionMsg.Body, "{") || strings.Contains(questionMsg.Body, "check_items") {
+		t.Fatalf("考察题消息应只展示干净题干: %+v", questionMsg)
+	}
+
+	// 首轮部分答对：开启补答，展示逐项 ✅/❌ 且不泄露 expected。
+	st.AnswerInput = "只答第一点：客户端发送 SYN 报文"
+	st.SubmitAnswerAsync()
+	settle(st)
+	if !st.PendingRetry || len(st.RetryPassedSeqs) != 1 || st.RetryPassedSeqs[0] != 1 {
+		t.Fatalf("首轮未全对应开启补答: pending=%v passed=%v", st.PendingRetry, st.RetryPassedSeqs)
+	}
+	firstBody := lastMessage(st).Body
+	for _, want := range []string{"- ✅ 核心机制（已命中）", "- ❌ 实际作用（未完整答出）", "补答 1 次"} {
+		if !strings.Contains(firstBody, want) {
+			t.Fatalf("首轮评分正文缺少 %q: %s", want, firstBody)
+		}
+	}
+	for _, leak := range []string{"围绕「TCP 三次握手」的核心机制与关键条件", "结合原文说明「TCP 三次握手」在实际场景中的关键作用"} {
+		if strings.Contains(firstBody, leak) {
+			t.Fatalf("首轮评分正文泄露隐藏参考答案: %s", firstBody)
+		}
+	}
+	if len(st.Weaknesses) != 1 {
+		t.Fatalf("首轮未全对应记 1 条活跃盲区，实际 %d", len(st.Weaknesses))
+	}
+	weaknessID := st.Weaknesses[0].ID
+
+	// 第 2 轮只补答漏项：保留首轮 ✅ 项，补答全对记为 passed_on_retry 且不重复插盲区。
+	st.AnswerInput = "确认双方收发能力正常，并同步初始序列号。"
+	st.SubmitAnswerAsync()
+	settle(st)
+	if st.PendingRetry || len(st.RetryPassedSeqs) != 0 {
+		t.Fatalf("补答通过后应关闭补答: pending=%v passed=%v", st.PendingRetry, st.RetryPassedSeqs)
+	}
+	retryBody := lastMessage(st).Body
+	for _, want := range []string{"- ✅ 核心机制（首轮已命中）", "- ✅ 实际作用（已命中）", "补答全对", "passed_on_retry"} {
+		if !strings.Contains(retryBody, want) {
+			t.Fatalf("补答正文缺少 %q: %s", want, retryBody)
+		}
+	}
+	if len(st.Weaknesses) != 1 || st.Weaknesses[0].ID != weaknessID {
+		t.Fatalf("补答后不应重复插入盲区: before=%q after=%+v", weaknessID, st.Weaknesses)
+	}
+	foundRetryMsg := false
+	for i := len(st.Messages) - 1; i >= 0; i-- {
+		if st.Messages[i].Role == "user" && st.Messages[i].Title == "补答" {
+			foundRetryMsg = true
+			break
+		}
+	}
+	if !foundRetryMsg {
+		t.Fatal("第 2 轮用户消息标题应为「补答」")
+	}
+	kpAfter, _ := st.SelectedKP()
+	if kpAfter.Status != memory.StatusWeakness {
+		t.Fatalf("补答通过仍应保持盲区状态，实际 %q", kpAfter.Status)
+	}
+}
