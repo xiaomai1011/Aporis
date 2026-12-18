@@ -294,6 +294,40 @@ func (s *AppState) wbMaterialColumn(c *ui.Context, t *ui.Theme, dragOver bool) {
 			}
 		})
 
+		// PDF 切换与翻页独立工具条：放在标题行下方，避免挤压资料标题宽度。
+		if s.PDFFileAvailable {
+			pdfMode := s.PDFViewMode != "text"
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+				// 「原课件 PDF」：当前就是 PDF 视图时高亮。
+				if pdfMode {
+					if ui.PrimaryButton(c, "原课件 PDF").Clicked() {
+						s.SetPDFViewMode("pdf")
+					}
+				} else if ui.Button(c, "原课件 PDF").Clicked() {
+					s.SetPDFViewMode("pdf")
+				}
+				// 「提取文本」：当前就是文本视图时高亮。
+				if pdfMode {
+					if ui.Button(c, "提取文本").Clicked() {
+						s.SetPDFViewMode("text")
+					}
+				} else if ui.PrimaryButton(c, "提取文本").Clicked() {
+					s.SetPDFViewMode("text")
+				}
+				ui.Spacer(c)
+				// 紧凑翻页控件：只在 PDF 视图下出现。
+				if pdfMode {
+					if ui.Button(c, "‹").Disabled(s.PDFPage <= 1).Clicked() {
+						s.JumpPDFPage(s.PDFPage - 1)
+					}
+					ui.Textf(c, "第 %d 页", s.PDFPage).FontSize(12).TextColor(t.TextMuted)
+					if ui.Button(c, "›").Clicked() {
+						s.JumpPDFPage(s.PDFPage + 1)
+					}
+				}
+			})
+		}
+
 		// 内联人工改判条
 		if hasKP && s.ShowManualModal {
 			ui.Column(c).FillWidth().Padding(10).Gap(8).Radius(t.Radius).
@@ -322,6 +356,10 @@ func (s *AppState) wbMaterialColumn(c *ui.Context, t *ui.Theme, dragOver bool) {
 		ui.Box(c).Grow(1).FillWidth().Radius(t.Radius).Clip().
 			Border(1, previewBorder).Background(t.Background).Children(func() {
 			switch {
+			case s.PDFFileAvailable && s.PDFViewMode != "text" && s.PDFWebView != nil:
+				// 原生内嵌 PDF：不构建该元素时 MyGo 会自动隐藏 WebView
+				// （切到别的板块或切到「提取文本」）。
+				ui.WebView(c, s.PDFWebView).Fill()
 			case s.SourceImage != nil:
 				ui.Image(c, s.SourceImage).Fit(ui.Contain).Fill()
 			case hasText:

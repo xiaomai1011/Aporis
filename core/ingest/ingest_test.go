@@ -233,6 +233,10 @@ func TestIngestCode_GoAndPython(t *testing.T) {
 
 // buildPDF 用纯 Go 字节构造最小合法 PDF。
 func buildPDF(pages []string) []byte {
+	return buildPDFWithFont("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", pages)
+}
+
+func buildPDFWithFont(fontObj string, pages []string) []byte {
 	var buf bytes.Buffer
 	offsets := map[int]int{}
 	writeObj := func(num int, body string) {
@@ -247,7 +251,7 @@ func buildPDF(pages []string) []byte {
 	}
 	writeObj(1, "<< /Type /Catalog /Pages 2 0 R >>")
 	writeObj(2, fmt.Sprintf("<< /Type /Pages /Kids [%s] /Count %d >>", strings.Join(kids, " "), n))
-	writeObj(3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+	writeObj(3, fontObj)
 	for i, content := range pages {
 		pageNum := 4 + i
 		contentNum := 4 + n + i
@@ -301,6 +305,42 @@ func TestIngestPDF_TextPages(t *testing.T) {
 	}
 	if len(res.Warnings) != 0 {
 		t.Fatalf("warnings = %v", res.Warnings)
+	}
+}
+
+func TestIngestPDF_RowReconstruction(t *testing.T) {
+	// 同行多个中英文片段按 X 坐标重组；第二行与第一行保持换行。
+	row1 := "BT /F1 12 Tf " +
+		"1 0 0 1 72 720 Tm <4E2D6587> Tj " + // 中文
+		"1 0 0 1 96 720 Tm <59276A21578B> Tj " + // 大模型
+		"1 0 0 1 132 720 Tm <0043004E004E> Tj " + // CNN
+		"1 0 0 1 152 720 Tm <006C0061007900650072> Tj ET" // layer
+	row2 := "BT /F1 12 Tf 1 0 0 1 72 700 Tm <7B2C4E8C884C> Tj ET" // 第二行
+	fontObj := "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /UniGB-UCS2-H >>"
+	data := buildPDFWithFont(fontObj, []string{row1 + " " + row2})
+
+	res, err := IngestBytes("slides.pdf", data, Options{})
+	if err != nil {
+		t.Fatalf("IngestBytes row PDF: %v", err)
+	}
+	if len(res.Chunks) != 1 {
+		t.Fatalf("chunks = %d, want 1: %+v", len(res.Chunks), res.Chunks)
+	}
+	content := res.Chunks[0].Content
+	if !strings.Contains(content, "中文大模型") {
+		t.Fatalf("同行中文片段未连续重组: %q", content)
+	}
+	if !strings.Contains(content, "CNN layer") {
+		t.Fatalf("同行英文词未补空格重组: %q", content)
+	}
+	if strings.Contains(content, "中\n文") || strings.Contains(content, "C\nN") {
+		t.Fatalf("文本仍碎成一字一行: %q", content)
+	}
+	if !strings.Contains(content, "\n第二行") {
+		t.Fatalf("第二行未按行保留换行: %q", content)
+	}
+	if res.Chunks[0].PageNo != 1 {
+		t.Fatalf("PageNo = %d, want 1", res.Chunks[0].PageNo)
 	}
 }
 

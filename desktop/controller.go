@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -123,6 +125,12 @@ type AppState struct {
 	ManualReason     string
 	Traces           []engine.Trace
 
+	// 原课件 PDF 预览
+	PDFViewMode      string // "pdf" 原课件预览 | "text" 提取文本预览
+	PDFWebView       *mygo.WebView
+	PDFPage          int
+	PDFFileAvailable bool
+
 	// 盲区中心状态
 	WeaknessSubjects       []string
 	SelectedWeakSubject    string
@@ -155,6 +163,7 @@ type AppState struct {
 	chunkLines       map[string]int
 	sourceImages     map[string][]byte
 	sourceImageInfos map[string]string
+	pdfServer        *pdfPreviewServer
 }
 
 // NewAppState 加载配置、凭据与 Harness，并初始化 UI 状态。
@@ -181,6 +190,11 @@ func NewAppState(opts StateOptions) (*AppState, error) {
 		chunkLines:       map[string]int{},
 		sourceImages:     map[string][]byte{},
 		sourceImageInfos: map[string]string{},
+		PDFViewMode:      "pdf",
+		PDFPage:          1,
+	}
+	if srv, err := newPDFPreviewServer(); err == nil {
+		st.pdfServer = srv
 	}
 	if key, err := secrets.Get(apiKeySecretKey); err != nil {
 		st.ErrorBanner = "读取系统凭据失败：" + err.Error()
@@ -205,7 +219,7 @@ func NewAppState(opts StateOptions) (*AppState, error) {
 	return st, nil
 }
 
-// Close 取消后台任务并关闭 Harness 持有的数据库连接。
+// Close 取消后台任务并关闭 Harness 持有的数据库连接、PDF 预览视图与服务。
 func (s *AppState) Close() error {
 	if s == nil {
 		return nil
@@ -214,12 +228,30 @@ func (s *AppState) Close() error {
 		s.cancel()
 	}
 	s.wg.Wait()
-	if s.harness != nil {
-		err := s.harness.Close()
-		s.harness = nil
-		return err
+	var firstErr error
+	if s.PDFWebView != nil {
+		wv := s.PDFWebView
+		s.PDFWebView = nil
+		func() {
+			defer func() { _ = recover() }()
+			if !wv.IsDestroyed() {
+				wv.Destroy()
+			}
+		}()
 	}
-	return nil
+	if s.pdfServer != nil {
+		if err := s.pdfServer.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		s.pdfServer = nil
+	}
+	if s.harness != nil {
+		if err := s.harness.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		s.harness = nil
+	}
+	return firstErr
 }
 
 // SetInvalidate 注册界面重绘回调（如 ui.Context.Invalidate）。
@@ -601,6 +633,147 @@ func (s *AppState) scrollToChunk(chunkID string) {
 	}
 }
 
+// ---------- 原课件 PDF 预览 ----------
+
+var (
+	cnPagePattern = regexp.MustCompile(`第\s*(\d+)\s*(?:[-–—~～至到]\s*\d+\s*)?页`)
+	enPagePattern = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:page|p)\.?\s*(\d+)`)
+)
+
+// extractPageNumber 优先使用切片页码，否则从来源定位串解析首个页码。
+func extractPageNumber(locator string, chunkPage int) int {
+	if chunkPage > 0 {
+		return chunkPage
+	}
+	locator = strings.TrimSpace(locator)
+	if locator == "" {
+		return 1
+	}
+	for _, re := range []*regexp.Regexp{cnPagePattern, enPagePattern} {
+		if m := re.FindStringSubmatch(locator); len(m) >= 2 {
+			if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 1
+}
+
+// SetPDFViewMode 切换原课件 PDF 预览与提取文本预览。
+func (s *AppState) SetPDFViewMode(mode string) {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode != "pdf" && mode != "text" {
+		return
+	}
+	s.PDFViewMode = mode
+	if mode != "pdf" {
+		return
+	}
+	src, ok := s.SelectedSource()
+	if !ok || src.SourceType != ingest.TypePDF {
+		return
+	}
+	page := s.PDFPage
+	if page < 1 {
+		page = 1
+	}
+	s.loadPDFPreview(src, page)
+}
+
+// JumpPDFPage 更新当前定位页码并导航内嵌 PDF 视图。
+func (s *AppState) JumpPDFPage(page int) {
+	if page < 1 {
+		page = 1
+	}
+	s.PDFPage = page
+	if s.PDFWebView == nil || s.PDFWebView.IsDestroyed() {
+		return
+	}
+	if !s.PDFFileAvailable || s.pdfServer == nil {
+		return
+	}
+	src, ok := s.SelectedSource()
+	if !ok {
+		return
+	}
+	u := s.pdfServer.URLFor(src.ID, page)
+	if u == "" {
+		return
+	}
+	_ = s.PDFWebView.Page().LoadURL(u)
+}
+
+// loadPDFPreview 为本地 PDF 资料登记预览服务并按需创建或导航内嵌 WebView。
+func (s *AppState) loadPDFPreview(src memory.Source, page int) {
+	if page < 1 {
+		page = 1
+	}
+	if src.SourceType != ingest.TypePDF {
+		s.PDFFileAvailable = false
+		return
+	}
+	path := strings.TrimSpace(src.OriginPath)
+	if s.pdfServer == nil || !isLocalPDFFile(path) {
+		s.PDFFileAvailable = false
+		return
+	}
+	if s.PDFViewMode == "" {
+		s.PDFViewMode = "pdf"
+	}
+	if s.pdfServer.Register(src.ID, path) == "" {
+		s.PDFFileAvailable = false
+		return
+	}
+	u := s.pdfServer.URLFor(src.ID, page)
+	if u == "" {
+		s.PDFFileAvailable = false
+		return
+	}
+	s.PDFFileAvailable = true
+	s.PDFPage = page
+	if s.window == nil {
+		return
+	}
+	if s.PDFWebView == nil || s.PDFWebView.IsDestroyed() {
+		var wv *mygo.WebView
+		var werr error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					wv = nil
+					werr = fmt.Errorf("创建内嵌预览失败：%v", r)
+				}
+			}()
+			wv, werr = s.window.NewWebView(mygo.WebViewOptions{URL: u, BackgroundColor: "#0D1017"})
+		}()
+		if werr != nil || wv == nil {
+			s.PDFViewMode = "text"
+			msg := "原课件 PDF 预览不可用，已切换为提取文本视图。"
+			if werr != nil {
+				msg += werr.Error()
+			}
+			s.ErrorBanner = msg
+			return
+		}
+		s.PDFWebView = wv
+		return
+	}
+	_ = s.PDFWebView.Page().LoadURL(u)
+}
+
+func (s *AppState) pdfPageForKP(kp memory.KnowledgePoint) int {
+	chunkPage := 0
+	if kp.ChunkID != "" {
+		for _, ch := range s.Chunks {
+			if ch.ID == kp.ChunkID {
+				chunkPage = ch.PageNo
+				break
+			}
+		}
+	}
+	return extractPageNumber(kp.SourceLocator, chunkPage)
+}
+
 func (s *AppState) rebuildSourceEditor(src memory.Source, chunks []memory.Chunk, imageData []byte) {
 	if s.SourceEditor == nil {
 		s.SourceEditor = &editor.State{}
@@ -791,6 +964,12 @@ func (s *AppState) loadSourceIntoState(src memory.Source, resetHint bool) {
 		}
 	}
 	s.rebuildSourceEditor(src, chunks, imageData)
+	if src.SourceType == ingest.TypePDF {
+		s.PDFViewMode = "pdf"
+		s.loadPDFPreview(src, 1)
+	} else {
+		s.PDFFileAvailable = false
+	}
 
 	kp, ok := findKP(kps, s.SelectedKPID)
 	if !ok {
@@ -811,6 +990,9 @@ func (s *AppState) loadSourceIntoState(src memory.Source, resetHint bool) {
 	}
 	if ok {
 		s.scrollToChunk(kp.ChunkID)
+		if s.PDFFileAvailable {
+			s.JumpPDFPage(s.pdfPageForKP(kp))
+		}
 	}
 }
 
@@ -1013,12 +1195,24 @@ func (s *AppState) finishImportInWorker(h *engine.Harness, outcome engine.Import
 			s.sourceImageInfos[sourceID] = info
 		}
 		s.rebuildSourceEditor(source, chunks, imageData)
+		if source.SourceType == ingest.TypePDF {
+			s.PDFViewMode = "pdf"
+			s.loadPDFPreview(source, 1)
+		} else {
+			s.PDFFileAvailable = false
+		}
 		if kp, ok := firstEnabledKP(kps); ok {
 			s.SelectedKPID = kp.ID
 			s.scrollToChunk(kp.ChunkID)
+			if s.PDFFileAvailable {
+				s.JumpPDFPage(s.pdfPageForKP(kp))
+			}
 		} else if len(kps) > 0 {
 			s.SelectedKPID = kps[0].ID
 			s.scrollToChunk(kps[0].ChunkID)
+			if s.PDFFileAvailable {
+				s.JumpPDFPage(s.pdfPageForKP(kps[0]))
+			}
 		} else {
 			s.SelectedKPID = ""
 		}
@@ -1183,6 +1377,9 @@ func (s *AppState) SelectKP(kpID string) {
 	s.SelectedKPID = kpID
 	s.CurrentHintLevel = 0
 	s.scrollToChunk(kp.ChunkID)
+	if s.PDFFileAvailable {
+		s.JumpPDFPage(s.pdfPageForKP(kp))
+	}
 	s.StatusBanner = "已选择考点：" + kp.Title
 }
 
@@ -1709,8 +1906,17 @@ func (s *AppState) StartWeaknessRetestAsync(weaknessID string) {
 			s.FreeAskExcerpt = ""
 			s.FreeAskQuestion = ""
 			s.rebuildSourceEditor(source, chunks, s.sourceImages[sourceID])
+			if source.SourceType == ingest.TypePDF {
+				s.PDFViewMode = "pdf"
+				s.loadPDFPreview(source, 1)
+			} else {
+				s.PDFFileAvailable = false
+			}
 			if kp, ok := findKP(kps, kpID); ok {
 				s.scrollToChunk(kp.ChunkID)
+				if s.PDFFileAvailable {
+					s.JumpPDFPage(s.pdfPageForKP(kp))
+				}
 			}
 			s.Messages = append(s.Messages, s.newMessage("system", "专项复测",
 				"已开启专项复测："+sess.Title, "复测"))

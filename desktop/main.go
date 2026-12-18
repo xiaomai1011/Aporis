@@ -26,6 +26,13 @@ type navItem struct {
 }
 
 func main() {
+	// 单实例锁：锁按应用名区分，所以必须先设名字再申请锁。
+	// 抢不到锁说明已有实例在运行（命令行已转交给它），本进程直接退出。
+	mygo.App.SetName(engine.BrandName)
+	if !mygo.App.RequestSingleInstanceLock() {
+		return
+	}
+
 	mygo.App.WhenReady(func() {
 		// AppState 必须在 App.Run() 就绪后创建：它会读取系统凭据服务。
 		st, err := NewAppState(StateOptions{})
@@ -47,6 +54,19 @@ func main() {
 		// 回填窗口引用（供文件对话框与后台任务的界面刷新使用），并绑定关闭事件释放资源。
 		st.window = win
 		win.OnClose(func(_ *mygo.CloseEvent) { _ = st.Close() })
+
+		// 再次启动时不新开实例，而是把已有窗口唤到前台。
+		mygo.App.OnSecondInstance(func(_ []string, _ string) {
+			win.Restore()
+			win.Show()
+			win.Focus()
+		})
+
+		// 启动时若上次选中的资料就是 PDF，立即建好内嵌预览，
+		// 让用户打开软件的第一帧就能直接看到原课件。
+		if st.PDFFileAvailable && st.PDFViewMode != "text" {
+			st.SetPDFViewMode("pdf")
+		}
 	})
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)

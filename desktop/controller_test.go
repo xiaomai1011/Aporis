@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"image"
 	"image/png"
 	"io"
@@ -48,6 +49,52 @@ func writeTestPNG(t *testing.T, dir string) string {
 	path := filepath.Join(dir, "shot.png")
 	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
 		t.Fatalf("写入测试图片失败: %v", err)
+	}
+	return path
+}
+
+func buildTestPDF(pages []string) []byte {
+	var buf bytes.Buffer
+	offsets := map[int]int{}
+	writeObj := func(num int, body string) {
+		offsets[num] = buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", num, body)
+	}
+	buf.WriteString("%PDF-1.4\n")
+	n := len(pages)
+	kids := make([]string, n)
+	for i := 0; i < n; i++ {
+		kids[i] = fmt.Sprintf("%d 0 R", 4+i)
+	}
+	writeObj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	writeObj(2, fmt.Sprintf("<< /Type /Pages /Kids [%s] /Count %d >>", strings.Join(kids, " "), n))
+	writeObj(3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+	for i, content := range pages {
+		pageNum := 4 + i
+		contentNum := 4 + n + i
+		writeObj(pageNum, fmt.Sprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents %d 0 R >>", contentNum))
+		writeObj(contentNum, fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", len(content), content))
+	}
+	xrefOffset := buf.Len()
+	total := 4 + 2*n
+	fmt.Fprintf(&buf, "xref\n0 %d\n", total)
+	buf.WriteString("0000000000 65535 f \n")
+	for num := 1; num < total; num++ {
+		fmt.Fprintf(&buf, "%010d 00000 n \n", offsets[num])
+	}
+	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", total, xrefOffset)
+	return buf.Bytes()
+}
+
+func writeTestPDF(t *testing.T, dir string) string {
+	t.Helper()
+	data := buildTestPDF([]string{
+		"BT /F1 12 Tf 72 720 Td (Page one algorithm) Tj ET",
+		"BT /F1 12 Tf 72 720 Td (Page two neural network) Tj ET",
+	})
+	path := filepath.Join(dir, "slides.pdf")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("写入测试 PDF 失败: %v", err)
 	}
 	return path
 }
@@ -583,5 +630,183 @@ func TestOpenAIModelsAutoFetchAndSelectModel(t *testing.T) {
 	st.FetchModelsAsync()
 	if st.ModelsStatus != "离线 Mock 模式无需拉取远程模型" {
 		t.Fatalf("Mock 模式 ModelsStatus = %q", st.ModelsStatus)
+	}
+}
+
+func TestPDFPreviewServer(t *testing.T) {
+	dir := t.TempDir()
+	pdfPath := filepath.Join(dir, "course.pdf")
+	payload := []byte("%PDF-1.4\npreview-payload-bytes")
+	if err := os.WriteFile(pdfPath, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := newPDFPreviewServer()
+	if err != nil {
+		t.Fatalf("newPDFPreviewServer: %v", err)
+	}
+	defer srv.Close()
+	if !strings.HasPrefix(srv.baseURL, "http://127.0.0.1:") {
+		t.Fatalf("预览服务应仅监听 127.0.0.1，实际 %q", srv.baseURL)
+	}
+
+	if srv.Register("", pdfPath) != "" || srv.Register("empty", "") != "" {
+		t.Fatal("空 sourceID 或空路径不应注册成功")
+	}
+	if srv.Register("missing", filepath.Join(dir, "missing.pdf")) != "" {
+		t.Fatal("不存在的 PDF 不应注册成功")
+	}
+	txtPath := filepath.Join(dir, "note.txt")
+	if err := os.WriteFile(txtPath, []byte("txt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if srv.Register("txt", txtPath) != "" {
+		t.Fatal("非 .pdf 文件不应注册成功")
+	}
+	if srv.URLFor("unregistered", 1) != "" {
+		t.Fatal("未注册 sourceID 的 URLFor 应为空")
+	}
+	if base := srv.Register("src-1", pdfPath); base == "" {
+		t.Fatal("合法 PDF 注册失败")
+	}
+	if got := srv.URLFor("src-1", 2); !strings.Contains(got, "?p=2#page=2") {
+		t.Fatalf("URLFor 页码格式不符: %q", got)
+	}
+	if got := srv.URLFor("src-1", 0); !strings.Contains(got, "?p=1#page=1") {
+		t.Fatalf("URLFor page<=0 应默认第 1 页: %q", got)
+	}
+
+	resp, err := http.Get(srv.URLFor("src-1", 1))
+	if err != nil {
+		t.Fatalf("GET pdf: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "application/pdf" {
+		t.Fatalf("Content-Type = %q", ct)
+	}
+	if cd := resp.Header.Get("Content-Disposition"); !strings.Contains(cd, "inline") {
+		t.Fatalf("Content-Disposition = %q", cd)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control = %q", cc)
+	}
+	if !bytes.Equal(body, payload) {
+		t.Fatalf("响应内容与文件不一致: %q", body)
+	}
+
+	// Range 分片加载。
+	req, err := http.NewRequest(http.MethodGet, srv.URLFor("src-1", 1), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Range", "bytes=0-3")
+	rangeResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rangeBody, _ := io.ReadAll(rangeResp.Body)
+	rangeResp.Body.Close()
+	if rangeResp.StatusCode != http.StatusPartialContent || string(rangeBody) != "%PDF" {
+		t.Fatalf("Range 响应不符: status=%d body=%q", rangeResp.StatusCode, rangeBody)
+	}
+
+	for _, u := range []string{
+		srv.baseURL + "/pdf/wrongtoken/src-1",
+		srv.baseURL + "/pdf/" + srv.token + "/not-registered",
+		srv.baseURL + "/pdf/" + srv.token + "/",
+	} {
+		resp, err := http.Get(u)
+		if err != nil {
+			t.Fatalf("GET %s: %v", u, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s status = %d, want 404", u, resp.StatusCode)
+		}
+	}
+}
+
+func TestExtractPageNumber(t *testing.T) {
+	cases := []struct {
+		locator   string
+		chunkPage int
+		want      int
+	}{
+		{"4.2.1 多层感知机应用实践 / 第30-34页", 0, 30},
+		{"第 12 页", 0, 12},
+		{"p.8", 0, 8},
+		{"page 15", 0, 15},
+		{"任意定位串", 5, 5},
+		{"无页码定位", 0, 1},
+	}
+	for _, tc := range cases {
+		if got := extractPageNumber(tc.locator, tc.chunkPage); got != tc.want {
+			t.Errorf("extractPageNumber(%q, %d) = %d, want %d", tc.locator, tc.chunkPage, got, tc.want)
+		}
+	}
+}
+
+func TestPDFPreviewImportAndKPPageSync(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+
+	pdfPath := writeTestPDF(t, dir)
+	st.ImportFileAsync(pdfPath)
+	settle(st)
+	if st.ErrorBanner != "" {
+		t.Fatalf("导入 PDF 失败: %s", st.ErrorBanner)
+	}
+	if len(st.Sources) != 1 {
+		t.Fatalf("资料数 = %d, want 1", len(st.Sources))
+	}
+	if !st.PDFFileAvailable || st.PDFViewMode != "pdf" || st.PDFPage < 1 {
+		t.Fatalf("PDF 预览状态不符: available=%v mode=%q page=%d", st.PDFFileAvailable, st.PDFViewMode, st.PDFPage)
+	}
+	if st.PDFWebView != nil {
+		t.Fatal("无窗口测试不应创建 WebView")
+	}
+	if len(st.KnowledgePoints) > 0 {
+		st.SelectKP(st.KnowledgePoints[0].ID)
+		if st.PDFPage < 1 {
+			t.Fatalf("SelectKP 后 PDFPage = %d", st.PDFPage)
+		}
+	}
+
+	st.AddManualKP("第二页考点", "摘要", "4.2.1 多层感知机应用实践 / 第 2 页")
+	manualID := st.SelectedKPID
+	st.PDFPage = 1
+	st.SelectKP(manualID)
+	if st.PDFPage != 2 {
+		t.Fatalf("SelectKP 未自动定位到第 2 页: PDFPage=%d", st.PDFPage)
+	}
+	if st.ErrorBanner != "" {
+		t.Fatalf("SelectKP 出错: %s", st.ErrorBanner)
+	}
+
+	st.SetPDFViewMode("text")
+	if st.PDFViewMode != "text" {
+		t.Fatalf("SetPDFViewMode(text) 失败: %q", st.PDFViewMode)
+	}
+	st.SetPDFViewMode("pdf")
+	if st.PDFViewMode != "pdf" || !st.PDFFileAvailable || st.PDFPage != 2 {
+		t.Fatalf("切回 PDF 视图状态不符: mode=%q available=%v page=%d", st.PDFViewMode, st.PDFFileAvailable, st.PDFPage)
+	}
+	st.JumpPDFPage(0)
+	if st.PDFPage != 1 {
+		t.Fatalf("JumpPDFPage(0) 应置为 1，实际 %d", st.PDFPage)
+	}
+
+	// 切换到非 PDF 资料时清空可用标记。
+	st.LoadSampleMaterialAsync()
+	settle(st)
+	if st.PDFFileAvailable {
+		t.Fatal("非 PDF 资料不应保持 PDFFileAvailable=true")
 	}
 }
