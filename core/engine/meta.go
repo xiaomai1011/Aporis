@@ -14,7 +14,7 @@ const (
 	// AppName 是应用与 CLI 的共享名称。
 	AppName = "pedagogy-harness"
 	// AppVersion 是当前阶段版本号。
-	AppVersion = "0.6.0-phase0"
+	AppVersion = "0.6.0-phase1"
 	// DefaultAgentSpecPath 是默认 Agent 行为规范文件路径。
 	DefaultAgentSpecPath = "agent.md"
 )

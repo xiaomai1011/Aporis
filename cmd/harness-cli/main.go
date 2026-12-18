@@ -38,6 +38,8 @@ func runWithAgentSpec(args []string, stdout, stderr io.Writer, agentSpecPath str
 			return 1
 		}
 		return 0
+	case "demo":
+		return runDemo(args[1:], stdout, stderr)
 	case "--help", "-h", "help":
 		printUsage(stdout)
 		return 0
@@ -49,7 +51,8 @@ func runWithAgentSpec(args []string, stdout, stderr io.Writer, agentSpecPath str
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintf(w, "用法：\n  %s --version\n  %s doctor\n", engine.AppName, engine.AppName)
+	fmt.Fprintf(w, "用法：\n  %s --version\n  %s doctor\n  %s demo [--mock] [--layer2] [--notes-dir <dir>]\n",
+		engine.AppName, engine.AppName, engine.AppName)
 }
 
 func runDoctor(out io.Writer, agentSpecPath string) error {

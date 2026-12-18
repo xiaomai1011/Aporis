@@ -47,3 +47,62 @@ func TestDoctorMissingAgentSpec(t *testing.T) {
 		t.Fatalf("错误提示不清晰: %q", errOut.String())
 	}
 }
+
+func TestDemoMockEndToEnd(t *testing.T) {
+	cases := []struct {
+		name       string
+		args       []string
+		wantLayer2 bool
+	}{
+		{"default mock", []string{"demo"}, false},
+		{"mock flag", []string{"demo", "--mock"}, false},
+		{"mock layer2", []string{"demo", "--mock", "--layer2"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			if code := run(tc.args, &out, &errOut); code != 0 {
+				t.Fatalf("demo 退出码 = %d, stderr=%q", code, errOut.String())
+			}
+			got := out.String()
+			for _, want := range []string{
+				"自动归类学科：计算机网络",
+				"考点：2 个；隐藏 Rubric：5 条",
+				"速查卡：2 张",
+				"第一层护栏：动作=rewritten",
+				"状态机：weakness",
+				"Markdown 已写入",
+				"状态机：mastered",
+				"活跃盲区清零：0；resolved 归档保留：1",
+				"原 Session 盲区 Markdown 已自动清理：true",
+				"检索词「握手」命中",
+				"动作：hint",
+				"护栏动作：rewritten",
+				"Rubric 命中数：3/3",
+				"耗时：",
+			} {
+				if !strings.Contains(got, want) {
+					t.Errorf("demo 输出缺少 %q:\n%s", want, got)
+				}
+			}
+			if tc.wantLayer2 != strings.Contains(got, "Layer2 语义复查") {
+				t.Errorf("Layer2 输出存在性不符（want=%t）:\n%s", tc.wantLayer2, got)
+			}
+		})
+	}
+}
+
+func TestDemoNotesDirPersistsQuickRef(t *testing.T) {
+	notes := t.TempDir()
+	var out, errOut bytes.Buffer
+	if code := run([]string{"demo", "--mock", "--notes-dir", notes}, &out, &errOut); code != 0 {
+		t.Fatalf("demo --notes-dir 退出码 = %d, stderr=%q", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), notes) {
+		t.Fatalf("输出未包含导出目录 %q:\n%s", notes, out.String())
+	}
+	entries, err := filepath.Glob(filepath.Join(notes, "quickref", "*", "*.md"))
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("速查 Markdown 导出数量 = %d, err=%v", len(entries), err)
+	}
+}

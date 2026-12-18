@@ -1,0 +1,454 @@
+package pedagogy
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/xiaomai1011/pedagogy-harness/core/guardrail"
+	"github.com/xiaomai1011/pedagogy-harness/core/llm"
+	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+)
+
+const allHitJSON = `{"items":[{"seq":1,"criterion":"指出气压随海拔升高而降低","hit":true,"evidence":"e1"},{"seq":2,"criterion":"说明沸点随之降低","hit":true,"evidence":"e2"}],"feedback":"回答完整"}`
+
+type fixture struct {
+	tutor     *Tutor
+	store     *memory.Store
+	mock      *llm.MockProvider
+	notes     string
+	kpID      string
+	sourceID  string
+	sessionID string
+	chunkID   string
+}
+
+func setup(t *testing.T, replies ...llm.MockReply) *fixture {
+	t.Helper()
+	store, err := memory.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	src, err := store.SaveSource(memory.Source{Title: "物理讲义", SourceType: "text", Subject: "物理"})
+	if err != nil {
+		t.Fatalf("save source: %v", err)
+	}
+	chunk := memory.Chunk{ID: "c1", SourceID: src.ID, Seq: 1, Heading: "气压与沸点",
+		Content: "海拔越高，大气压越低，水的沸点随之降低。在高原上用普通锅很难把水烧到一百摄氏度。"}
+	if err := store.SaveChunks(src.ID, []memory.Chunk{chunk}); err != nil {
+		t.Fatalf("save chunks: %v", err)
+	}
+	kp, err := store.SaveKnowledgePoint(memory.KnowledgePoint{
+		SourceID: src.ID, ChunkID: chunk.ID, Subject: "物理", Title: "气压与沸点",
+		Summary: "气压降低导致沸点降低", SourceLocator: "第 1 页", Status: memory.StatusUntested, Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("save kp: %v", err)
+	}
+	if err := store.ReplaceRubricItems(kp.ID, []memory.RubricItem{
+		{Criterion: "指出气压随海拔升高而降低", Seq: 1, Weight: 1, MustHit: true},
+		{Criterion: "说明沸点随之降低", Seq: 2, Weight: 1, MustHit: true},
+	}); err != nil {
+		t.Fatalf("save rubrics: %v", err)
+	}
+	sess, err := store.CreateSession(memory.Session{
+		Subject: "物理", SourceID: src.ID, TargetKPID: kp.ID, Title: "物理学习", Mode: memory.SessionStudy,
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	mock := &llm.MockProvider{Replies: replies}
+	tutor, err := NewTutor(TutorConfig{Provider: mock, Store: store, NotesDir: t.TempDir(), PassThreshold: 0.80})
+	if err != nil {
+		t.Fatalf("new tutor: %v", err)
+	}
+	return &fixture{tutor: tutor, store: store, mock: mock, notes: tutor.cfg.NotesDir,
+		kpID: kp.ID, sourceID: src.ID, sessionID: sess.ID, chunkID: chunk.ID}
+}
+
+func (f *fixture) docPath(sessionID string) string {
+	return filepath.Join(f.notes, "weaknesses", "物理", sessionID+".md")
+}
+
+func eventTypes(t *testing.T, store *memory.Store, sessionID string) map[string]int {
+	t.Helper()
+	events, err := store.ListEvents(sessionID, 0)
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	out := map[string]int{}
+	for _, ev := range events {
+		out[ev.EventType]++
+	}
+	return out
+}
+
+func TestDecideMasteryMatrix(t *testing.T) {
+	cases := []struct {
+		name    string
+		verdict guardrail.GradeVerdict
+		hint    int
+		gaveUp  bool
+		status  memory.MasteryStatus
+		record  bool
+		resolve bool
+		reason  string
+	}{
+		{"independent pass", guardrail.GradeVerdict{Passed: true}, 0, false, memory.StatusMastered, false, true, "independent_mastery"},
+		{"pass with L1", guardrail.GradeVerdict{Passed: true}, 1, false, memory.StatusWeakness, true, false, "used_hint_L1"},
+		{"pass with L3", guardrail.GradeVerdict{Passed: true}, 3, false, memory.StatusWeakness, true, false, "used_hint_L3"},
+		{"fail no hint", guardrail.GradeVerdict{Passed: false}, 0, false, memory.StatusWeakness, true, false, "rubric_miss"},
+		{"fail with L2", guardrail.GradeVerdict{Passed: false}, 2, false, memory.StatusWeakness, true, false, "used_hint_L2_and_miss"},
+		{"give up", guardrail.GradeVerdict{Passed: true}, 0, true, memory.StatusWeakness, true, false, "gave_up"},
+		{"give up with hint", guardrail.GradeVerdict{Passed: true}, 2, true, memory.StatusWeakness, true, false, "gave_up"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := DecideMastery(tc.verdict, tc.hint, tc.gaveUp)
+			if got.NewStatus != tc.status || got.RecordWeakness != tc.record || got.ResolveWeakness != tc.resolve || got.Reason != tc.reason {
+				t.Fatalf("unexpected outcome: %+v", got)
+			}
+		})
+	}
+	for in, want := range map[int]int{-2: 1, 0: 1, 1: 1, 2: 2, 3: 3, 9: 3} {
+		if got := ClampHintLevel(in); got != want {
+			t.Fatalf("ClampHintLevel(%d)=%d want %d", in, got, want)
+		}
+	}
+}
+
+func TestNewTutorValidation(t *testing.T) {
+	store, err := memory.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := NewTutor(TutorConfig{Store: store}); err == nil {
+		t.Fatal("expected error for nil provider")
+	}
+	if _, err := NewTutor(TutorConfig{Provider: &llm.MockProvider{}}); err == nil {
+		t.Fatal("expected error for nil store")
+	}
+}
+
+func TestAskQuestionStreams(t *testing.T) {
+	f := setup(t, llm.MockReply{Content: "问题：为什么高原上用普通锅很难把水烧到一百摄氏度？"})
+	var streamed strings.Builder
+	res, err := f.tutor.AskQuestion(context.Background(), AskQuestionRequest{
+		SessionID: f.sessionID, KPID: f.kpID,
+		OnChunk: func(c llm.StreamChunk) error {
+			streamed.WriteString(c.Delta)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("AskQuestion: %v", err)
+	}
+	if res.Question == "" || streamed.String() != res.Question {
+		t.Fatalf("stream mismatch: %q vs %q", streamed.String(), res.Question)
+	}
+	if len(res.Trace.SelectedChunkIDs) == 0 || res.Trace.SelectedChunkIDs[0] != f.chunkID {
+		t.Fatalf("expected focus chunk selected: %v", res.Trace.SelectedChunkIDs)
+	}
+	if eventTypes(t, f.store, f.sessionID)["ask_question"] != 1 {
+		t.Fatal("expected ask_question event")
+	}
+}
+
+func TestRequestHintRewriteAndFallback(t *testing.T) {
+	t.Run("rewrite passes", func(t *testing.T) {
+		f := setup(t,
+			llm.MockReply{Content: "答案是：海拔越高气压越低，沸点降低。"},
+			llm.MockReply{Content: "关键词：气压、沸点；请定位原文第 1 页相关段落。"},
+		)
+		res, err := f.tutor.RequestHint(context.Background(), HintRequest{
+			SessionID: f.sessionID, KPID: f.kpID, Level: 1, LearnerAttempt: "不知道",
+		})
+		if err != nil {
+			t.Fatalf("RequestHint: %v", err)
+		}
+		if res.Level != 1 || res.Action != guardrail.ActionRewritten {
+			t.Fatalf("unexpected hint result: %+v", res)
+		}
+		if !strings.Contains(res.Content, "关键词") || res.Trace.Guard == nil || !res.Trace.Guard.RewriteAttempted {
+			t.Fatalf("unexpected trace/content: %+v", res)
+		}
+		if len(res.Trace.Guard.InitialViolations) == 0 || len(res.Trace.Guard.FinalViolations) != 0 {
+			t.Fatalf("unexpected guard trace: %+v", res.Trace.Guard)
+		}
+		calls := f.mock.Calls()
+		if len(calls) != 2 {
+			t.Fatalf("expected 2 model calls, got %d", len(calls))
+		}
+		lastMsg := calls[1].Messages[len(calls[1].Messages)-1].Content
+		if !strings.Contains(lastMsg, "违规项") || !strings.Contains(lastMsg, "direct_conclusion") {
+			t.Fatalf("rewrite prompt missing violation detail: %s", lastMsg)
+		}
+		events := eventTypes(t, f.store, f.sessionID)
+		if events["hint"] != 1 || events["guardrail_rewrite"] != 1 {
+			t.Fatalf("unexpected events: %v", events)
+		}
+	})
+
+	t.Run("second leak falls back", func(t *testing.T) {
+		f := setup(t,
+			llm.MockReply{Content: "答案是：海拔越高气压越低，沸点降低。"},
+			llm.MockReply{Content: "正确答案就是气压越低沸点越低。"},
+		)
+		res, err := f.tutor.RequestHint(context.Background(), HintRequest{
+			SessionID: f.sessionID, KPID: f.kpID, Level: 1,
+		})
+		if err != nil {
+			t.Fatalf("RequestHint: %v", err)
+		}
+		if res.Action != guardrail.ActionFallback {
+			t.Fatalf("expected fallback, got %s", res.Action)
+		}
+		if !strings.Contains(res.Content, "请先回到原文") {
+			t.Fatalf("expected safe fallback content, got %q", res.Content)
+		}
+		if res.Trace.Guard == nil || len(res.Trace.Guard.FinalViolations) == 0 {
+			t.Fatalf("expected final violations in trace: %+v", res.Trace.Guard)
+		}
+		events := eventTypes(t, f.store, f.sessionID)
+		if events["hint"] != 1 || events["guardrail_rewrite"] != 1 {
+			t.Fatalf("unexpected events: %v", events)
+		}
+	})
+}
+
+func TestFullWeaknessLifecycle(t *testing.T) {
+	f := setup(t, llm.MockReply{Content: allHitJSON}, llm.MockReply{Content: allHitJSON})
+	ctx := context.Background()
+
+	// 1) 使用 L1 提示后答对：仍强制记入盲区并生成 Markdown。
+	first, err := f.tutor.SubmitAnswer(ctx, SubmitAnswerRequest{
+		SessionID: f.sessionID, KPID: f.kpID, Answer: "海拔高气压低所以沸点低", HintLevelUsed: 1,
+	})
+	if err != nil {
+		t.Fatalf("SubmitAnswer: %v", err)
+	}
+	if !first.Verdict.Passed || first.Outcome.NewStatus != memory.StatusWeakness || !first.Outcome.RecordWeakness || first.WeaknessID == "" {
+		t.Fatalf("unexpected first result: %+v", first)
+	}
+	kp, err := f.store.GetKnowledgePoint(f.kpID)
+	if err != nil || kp.Status != memory.StatusWeakness {
+		t.Fatalf("expected weakness status, got %+v err=%v", kp, err)
+	}
+	docPath := f.docPath(f.sessionID)
+	data, err := os.ReadFile(docPath)
+	if err != nil {
+		t.Fatalf("expected weakness doc: %v", err)
+	}
+	if !strings.Contains(string(data), "气压与沸点") || !strings.Contains(string(data), "used_hint_L1") {
+		t.Fatalf("unexpected doc content: %s", string(data))
+	}
+
+	// 2) 从盲区单开专项复测会话。
+	retest, err := f.tutor.StartWeaknessRetest(ctx, first.WeaknessID)
+	if err != nil {
+		t.Fatalf("StartWeaknessRetest: %v", err)
+	}
+	if retest.Mode != memory.SessionWeaknessRetest || retest.TargetKPID != f.kpID || retest.SourceID != f.sourceID || retest.Subject != "物理" {
+		t.Fatalf("unexpected retest session: %+v", retest)
+	}
+
+	// 3) 复测零提示独立答对：KP 变 mastered，活跃盲区清零，归档保留，原盲区文档删除。
+	second, err := f.tutor.SubmitAnswer(ctx, SubmitAnswerRequest{
+		SessionID: retest.ID, KPID: f.kpID, Answer: "海拔升高气压降低，因此沸点降低", HintLevelUsed: 0,
+	})
+	if err != nil {
+		t.Fatalf("retest SubmitAnswer: %v", err)
+	}
+	if second.Outcome.NewStatus != memory.StatusMastered || !second.Outcome.ResolveWeakness || second.ResolvedCount != 1 || second.WeaknessID != "" {
+		t.Fatalf("unexpected second result: %+v", second)
+	}
+	kp, _ = f.store.GetKnowledgePoint(f.kpID)
+	if kp.Status != memory.StatusMastered || kp.ManualOverride {
+		t.Fatalf("expected mastered non-manual kp, got %+v", kp)
+	}
+	active, _ := f.store.ListWeaknesses(memory.WeaknessFilter{KPID: f.kpID, Status: memory.WeaknessActive})
+	if len(active) != 0 {
+		t.Fatalf("expected no active weaknesses, got %d", len(active))
+	}
+	resolved, _ := f.store.ListWeaknesses(memory.WeaknessFilter{KPID: f.kpID, Status: memory.WeaknessResolved})
+	if len(resolved) != 1 || resolved[0].ResolvedSessionID != retest.ID || resolved[0].ResolvedAt == nil {
+		t.Fatalf("expected resolved archive, got %+v", resolved)
+	}
+	if _, err := os.Stat(docPath); !os.IsNotExist(err) {
+		t.Fatalf("expected original weakness doc removed, err=%v", err)
+	}
+}
+
+func TestGiveUpRecordsWeaknessAndExplanation(t *testing.T) {
+	f := setup(t)
+	res, err := f.tutor.GiveUp(context.Background(), f.sessionID, f.kpID)
+	if err != nil {
+		t.Fatalf("GiveUp: %v", err)
+	}
+	if res.Outcome.NewStatus != memory.StatusWeakness || res.Outcome.Reason != "gave_up" || res.WeaknessID == "" {
+		t.Fatalf("unexpected outcome: %+v", res)
+	}
+	if !strings.Contains(res.Explanation, "参考解析") || !strings.Contains(res.Explanation, "指出气压随海拔升高而降低") {
+		t.Fatalf("unexpected explanation: %q", res.Explanation)
+	}
+	w, err := f.store.GetWeakness(res.WeaknessID)
+	if err != nil || !w.GaveUp || w.Reason != "gave_up" || w.Status != memory.WeaknessActive {
+		t.Fatalf("unexpected weakness: %+v err=%v", w, err)
+	}
+	kp, _ := f.store.GetKnowledgePoint(f.kpID)
+	if kp.Status != memory.StatusWeakness {
+		t.Fatalf("expected weakness status, got %s", kp.Status)
+	}
+	data, err := os.ReadFile(f.docPath(f.sessionID))
+	if err != nil || !strings.Contains(string(data), "是否放弃：是") {
+		t.Fatalf("expected give-up doc, err=%v content=%s", err, string(data))
+	}
+	if eventTypes(t, f.store, f.sessionID)["give_up"] != 1 {
+		t.Fatal("expected give_up event")
+	}
+}
+
+func TestFreeAskAndSaveWeakness(t *testing.T) {
+	f := setup(t,
+		llm.MockReply{Content: "先想想：海拔升高时，周围空气压强的变化会影响水的沸腾条件吗？"},
+		llm.MockReply{Content: `{"items":[{"seq":1,"criterion":"准确解释「高原烧水」的核心概念或原因","hit":true,"evidence":"e1"},{"seq":2,"criterion":"结合原文片段或备注说明关键细节或应用","hit":true,"evidence":"e2"}],"feedback":"ok"}`},
+	)
+	ctx := context.Background()
+	excerpt := "海拔越高，大气压越低，水的沸点随之降低。在高原上用普通锅很难把水烧到一百摄氏度。"
+
+	res, err := f.tutor.FreeAsk(ctx, FreeAskRequest{
+		SessionID: f.sessionID, SourceID: f.sourceID, Excerpt: excerpt, Question: "为什么高原上水烧不开？",
+	})
+	if err != nil {
+		t.Fatalf("FreeAsk: %v", err)
+	}
+	if res.Action != guardrail.ActionPass || res.Reply == "" || res.Trace.Guard == nil || !res.Trace.Guard.Layer1Checked {
+		t.Fatalf("unexpected free ask result: %+v", res)
+	}
+	if eventTypes(t, f.store, f.sessionID)["free_ask"] != 1 {
+		t.Fatal("expected free_ask event")
+	}
+
+	saved, err := f.tutor.SaveFreeAskWeakness(ctx, SaveFreeAskWeaknessRequest{
+		SessionID: f.sessionID, SourceID: f.sourceID, Title: "高原烧水",
+		Excerpt: excerpt, Note: "不懂气压与沸点的关系",
+	})
+	if err != nil {
+		t.Fatalf("SaveFreeAskWeakness: %v", err)
+	}
+	if saved.KP.ID == "" || saved.KP.Status != memory.StatusWeakness || saved.KP.Subject != "物理" {
+		t.Fatalf("unexpected kp: %+v", saved.KP)
+	}
+	if saved.Weakness.ID == "" || saved.Weakness.Status != memory.WeaknessActive || saved.Weakness.Reason != "free_ask" {
+		t.Fatalf("unexpected weakness: %+v", saved.Weakness)
+	}
+	if saved.SyncedDoc == "" {
+		t.Fatal("expected synced doc path")
+	}
+	data, err := os.ReadFile(saved.SyncedDoc)
+	if err != nil || !strings.Contains(string(data), "高原烧水") {
+		t.Fatalf("expected weakness doc, err=%v content=%s", err, string(data))
+	}
+
+	// 自由追问盲区自带基础 Rubric，可直接单开复测并走完零提示独立掌握闭环。
+	rubrics, err := f.store.ListRubricItems(saved.KP.ID)
+	if err != nil || len(rubrics) != 2 || !rubrics[0].MustHit || rubrics[1].MustHit {
+		t.Fatalf("expected 2 basic rubrics, got %+v err=%v", rubrics, err)
+	}
+	retest, err := f.tutor.StartWeaknessRetest(ctx, saved.Weakness.ID)
+	if err != nil {
+		t.Fatalf("StartWeaknessRetest: %v", err)
+	}
+	ans, err := f.tutor.SubmitAnswer(ctx, SubmitAnswerRequest{
+		SessionID: retest.ID, KPID: saved.KP.ID, Answer: "高原气压低导致水的沸点降低", HintLevelUsed: 0,
+	})
+	if err != nil {
+		t.Fatalf("retest SubmitAnswer: %v", err)
+	}
+	if ans.Outcome.NewStatus != memory.StatusMastered || !ans.Outcome.ResolveWeakness || ans.ResolvedCount != 1 {
+		t.Fatalf("unexpected retest result: %+v", ans)
+	}
+	kp, _ := f.store.GetKnowledgePoint(saved.KP.ID)
+	if kp.Status != memory.StatusMastered {
+		t.Fatalf("expected mastered kp, got %s", kp.Status)
+	}
+	active, _ := f.store.ListWeaknesses(memory.WeaknessFilter{KPID: saved.KP.ID, Status: memory.WeaknessActive})
+	if len(active) != 0 {
+		t.Fatalf("expected no active weaknesses, got %d", len(active))
+	}
+	if _, err := os.Stat(saved.SyncedDoc); !os.IsNotExist(err) {
+		t.Fatalf("expected original weakness doc removed, err=%v", err)
+	}
+}
+
+func TestManualSetStatus(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	w, err := f.store.RecordWeakness(memory.Weakness{
+		KPID: f.kpID, SessionID: f.sessionID, SourceID: f.sourceID, Subject: "物理",
+		Title: "气压与沸点", Reason: "used_hint_L1", HintLevelUsed: 1,
+	})
+	if err != nil {
+		t.Fatalf("record weakness: %v", err)
+	}
+	if _, err := f.store.SyncSessionWeaknessDoc(f.notes, f.sessionID); err != nil {
+		t.Fatalf("sync doc: %v", err)
+	}
+	docPath := f.docPath(f.sessionID)
+	if _, err := os.Stat(docPath); err != nil {
+		t.Fatalf("expected doc before manual status: %v", err)
+	}
+
+	if err := f.tutor.ManualSetStatus(ctx, f.kpID, memory.StatusMastered, "x"); err == nil {
+		t.Fatal("expected reject for non-manual status")
+	}
+	if err := f.tutor.ManualSetStatus(ctx, f.kpID, memory.StatusWeakness, "x"); err == nil {
+		t.Fatal("expected reject for weakness status")
+	}
+
+	if err := f.tutor.ManualSetStatus(ctx, f.kpID, memory.StatusManualMastered, "老师复核"); err != nil {
+		t.Fatalf("ManualSetStatus manual_mastered: %v", err)
+	}
+	kp, _ := f.store.GetKnowledgePoint(f.kpID)
+	if kp.Status != memory.StatusManualMastered || !kp.ManualOverride || kp.ManualReason != "老师复核" {
+		t.Fatalf("unexpected kp after manual mastered: %+v", kp)
+	}
+	gotW, _ := f.store.GetWeakness(w.ID)
+	if gotW.Status != memory.WeaknessResolved {
+		t.Fatalf("expected weakness archived, got %s", gotW.Status)
+	}
+	if _, err := os.Stat(docPath); !os.IsNotExist(err) {
+		t.Fatalf("expected doc removed after manual mastered, err=%v", err)
+	}
+
+	if err := f.tutor.ManualSetStatus(ctx, f.kpID, memory.StatusManualWeakness, "仍需加强"); err != nil {
+		t.Fatalf("ManualSetStatus manual_weakness: %v", err)
+	}
+	kp, _ = f.store.GetKnowledgePoint(f.kpID)
+	if kp.Status != memory.StatusManualWeakness || !kp.ManualOverride || kp.ManualReason != "仍需加强" {
+		t.Fatalf("unexpected kp after manual weakness: %+v", kp)
+	}
+	if eventTypes(t, f.store, "")["manual_status"] != 2 {
+		t.Fatal("expected manual_status events")
+	}
+}
+
+func TestSubmitAnswerWithoutRubricFails(t *testing.T) {
+	f := setup(t)
+	kp, err := f.store.SaveKnowledgePoint(memory.KnowledgePoint{
+		SourceID: f.sourceID, Subject: "物理", Title: "无细则知识点", Status: memory.StatusUntested, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.tutor.SubmitAnswer(context.Background(), SubmitAnswerRequest{
+		SessionID: f.sessionID, KPID: kp.ID, Answer: "随便答",
+	})
+	if err == nil || !strings.Contains(err.Error(), "评分细则") {
+		t.Fatalf("expected missing rubric error, got %v", err)
+	}
+}
