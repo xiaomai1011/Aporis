@@ -20,6 +20,7 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
 
+	hctx "github.com/xiaomai1011/pedagogy-harness/core/context"
 	"github.com/xiaomai1011/pedagogy-harness/core/engine"
 	"github.com/xiaomai1011/pedagogy-harness/core/guardrail"
 	"github.com/xiaomai1011/pedagogy-harness/core/ingest"
@@ -1483,6 +1484,7 @@ func (s *AppState) RequestHintAsync(level int) {
 	if s.ActiveSession != nil {
 		sid = s.ActiveSession.ID
 	}
+	history := s.buildContextHistory()
 	s.launchOp(fmt.Sprintf("正在生成 L%d 提示…", lvl), func(h *engine.Harness, ctx context.Context) {
 		sessionID, ok := s.ensureSessionInWorker(h, sid, sourceID, title)
 		if !ok {
@@ -1493,6 +1495,7 @@ func (s *AppState) RequestHintAsync(level int) {
 			KPID:           kpID,
 			Level:          lvl,
 			LearnerAttempt: attempt,
+			History:        history,
 		})
 		if err != nil {
 			s.postFail("生成提示失败", err)
@@ -1528,11 +1531,35 @@ func (s *AppState) statusLabelInternal(status memory.MasteryStatus) string {
 	}
 }
 
+const maxContextHistoryTurns = 12
+
+// buildContextHistory 在主线程快照对话区最近的历史轮次，供评分、提示与自由追问使用。
+func (s *AppState) buildContextHistory() []hctx.Turn {
+	turns := make([]hctx.Turn, 0, maxContextHistoryTurns)
+	for i := range s.Messages {
+		m := &s.Messages[i]
+		body := strings.TrimSpace(m.Body)
+		if body == "" {
+			continue
+		}
+		switch m.Role {
+		case "tutor", "hint":
+			turns = append(turns, hctx.Turn{Role: llm.RoleAssistant, Content: body})
+		case "user":
+			turns = append(turns, hctx.Turn{Role: llm.RoleUser, Content: body})
+		}
+	}
+	if len(turns) > maxContextHistoryTurns {
+		turns = turns[len(turns)-maxContextHistoryTurns:]
+	}
+	return turns
+}
+
 func formatVerdictBody(res pedagogy.AnswerResult) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Rubric 命中 %d/%d，得分 %.2f。\n", res.Verdict.HitCount, res.Verdict.TotalCount, res.Verdict.Score)
-	if len(res.Verdict.MissedMustHit) > 0 {
-		b.WriteString("漏答必答项：" + strings.Join(res.Verdict.MissedMustHit, "、") + "\n")
+	if len(res.Verdict.MissedMustHit) > 0 && res.Outcome.NewStatus != memory.StatusMastered {
+		fmt.Fprintf(&b, "尚有 %d 条必答要点未完整覆盖（可在右侧「Harness 透视」查看明细）。\n", len(res.Verdict.MissedMustHit))
 	}
 	fmt.Fprintf(&b, "掌握裁决：%s（原因：%s）。", masteryStatusLabel(res.Outcome.NewStatus), res.Outcome.Reason)
 	if feedback := strings.TrimSpace(res.Verdict.Feedback); feedback != "" {
@@ -1573,6 +1600,7 @@ func (s *AppState) SubmitAnswerAsync() {
 		return
 	}
 	answer := strings.TrimSpace(s.AnswerInput)
+	history := s.buildContextHistory()
 	if answer != "" {
 		s.Messages = append(s.Messages, s.newMessage("user", "我的作答", answer, ""))
 		s.AnswerInput = ""
@@ -1599,6 +1627,7 @@ func (s *AppState) SubmitAnswerAsync() {
 			KPID:          kpID,
 			Answer:        answer,
 			HintLevelUsed: hintLevel,
+			History:       history,
 		})
 		if err != nil {
 			s.postFail("提交评分失败", err)
@@ -1687,6 +1716,7 @@ func (s *AppState) FreeAskAsync() {
 		sid = s.ActiveSession.ID
 	}
 	s.FreeAskExcerpt = excerpt
+	history := s.buildContextHistory()
 	s.Messages = append(s.Messages, s.newMessage("user", "自由追问", question, ""))
 	s.launchOp("正在自由追问…", func(h *engine.Harness, ctx context.Context) {
 		sessionID := sid
@@ -1702,6 +1732,7 @@ func (s *AppState) FreeAskAsync() {
 			SourceID:  sourceID,
 			Excerpt:   excerpt,
 			Question:  question,
+			History:   history,
 		})
 		if err != nil {
 			s.postFail("自由追问失败", err)

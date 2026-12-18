@@ -284,7 +284,7 @@ func buildSystemPrompt(opts ExtractOptions) string {
 只输出一个合法 JSON 对象，不要输出 Markdown 代码块或额外解释。JSON 结构如下：
 {"subject":"自动归类的学科名称","knowledge_points":[{"title":"考点标题","summary":"考点简明解释","chunk_seq":1,"source_locator":"原文定位（如 第 3 页 / L10-L20 / 章节标题）","rubric":[{"criterion":"评分要点","weight":1.0,"must_hit":true}]}],"quickref_cards":[{"title":"速查卡标题","kp_title":"对应考点标题","summary":"一眼能懂的要点","pitfalls":"易错点","comparisons":"易混对比","locator":"原文定位"}]}
 要求：
-1. 每个考点必须给出 ` + fmt.Sprintf("%d–%d", opts.MinRubricPerPoint, opts.MaxRubricPerPoint) + ` 条 rubric，至少 1 条 must_hit=true，weight 为数字。
+1. 每个考点必须给出 ` + fmt.Sprintf("%d–%d", opts.MinRubricPerPoint, opts.MaxRubricPerPoint) + ` 条 rubric，至少 1 条 must_hit=true，weight 为数字。每条 rubric 只对应 1 个清晰单一、可独立核验的要点，且必须严格来自原文切片中明确出现的内容，严禁编造或脑补原文未提及的年份、人名、事件或细节。
 2. 考点数量不超过 ` + fmt.Sprintf("%d", opts.MaxPoints) + ` 个；chunk_seq 必须来自资料中的 [seq=...] 标头，source_locator 尽量引用原文定位。
 3. 速查卡要精简易懂，每张卡通过 kp_title 关联一个考点标题。
 4. 若资料为图片，请结合图片内容抽取。`

@@ -176,6 +176,94 @@ func keywordsFor(kp memory.KnowledgePoint) []string {
 	return nil
 }
 
+func isASCIIAlnum(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+}
+
+// sanitizeMarkdownBlanks 将非代码区域中会被 Markdown 解析为强调/加粗的连续下划线
+// 替换为等长的全角下划线，保留单下划线标识符（如 snake_case）与代码块原样。
+func sanitizeMarkdownBlanks(s string) string {
+	if s == "" || !strings.ContainsRune(s, '_') {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	inFence := false
+	var fenceChar byte
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if inFence {
+			if len(trimmed) >= 3 && trimmed[0] == fenceChar && trimmed[1] == fenceChar && trimmed[2] == fenceChar {
+				inFence = false
+				fenceChar = 0
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			inFence = true
+			fenceChar = trimmed[0]
+			continue
+		}
+		lines[i] = sanitizeLineBlanks(line)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func sanitizeLineBlanks(line string) string {
+	if !strings.ContainsRune(line, '_') {
+		return line
+	}
+	runes := []rune(line)
+	var b strings.Builder
+	b.Grow(len(line))
+	codeTicks := 0
+	i := 0
+	for i < len(runes) {
+		r := runes[i]
+		if r == '`' {
+			j := i
+			for j < len(runes) && runes[j] == '`' {
+				j++
+			}
+			runLen := j - i
+			if codeTicks == 0 {
+				codeTicks = runLen
+			} else if runLen == codeTicks {
+				codeTicks = 0
+			}
+			b.WriteString(string(runes[i:j]))
+			i = j
+			continue
+		}
+		if r == '_' && codeTicks == 0 {
+			j := i
+			for j < len(runes) && runes[j] == '_' {
+				j++
+			}
+			runLen := j - i
+			replace := false
+			if runLen >= 3 {
+				replace = true
+			} else if runLen == 2 {
+				prevAlnum := i > 0 && isASCIIAlnum(runes[i-1])
+				nextAlnum := j < len(runes) && isASCIIAlnum(runes[j])
+				replace = !prevAlnum || !nextAlnum
+			}
+			if replace {
+				for k := 0; k < runLen; k++ {
+					b.WriteRune('＿')
+				}
+			} else {
+				b.WriteString(string(runes[i:j]))
+			}
+			i = j
+			continue
+		}
+		b.WriteRune(r)
+		i++
+	}
+	return b.String()
+}
+
 func (t *Tutor) chat(ctx context.Context, msgs []llm.Message, temp float64, jsonMode bool) (string, error) {
 	req := llm.Request{Messages: msgs, Temperature: &temp}
 	if jsonMode {
@@ -281,12 +369,28 @@ func (t *Tutor) AskQuestion(ctx context.Context, req AskQuestionRequest) (AskQue
 	if err != nil {
 		return AskQuestionResult{}, err
 	}
+	rubrics, err := t.cfg.Store.ListRubricItems(kp.ID)
+	if err != nil {
+		return AskQuestionResult{}, err
+	}
 	userTurn := fmt.Sprintf("请针对知识点「%s」出 1 道紧扣原文的考察题。只输出题目本身，不要给出答案。", kp.Title)
 	if s := strings.TrimSpace(kp.Summary); s != "" {
 		userTurn += "\n知识点摘要：" + s
 	}
+	if len(rubrics) > 0 {
+		var rb strings.Builder
+		for _, r := range rubrics {
+			flag := ""
+			if r.MustHit {
+				flag = " [必答]"
+			}
+			fmt.Fprintf(&rb, "- seq=%d%s: %s\n", r.Seq, flag, r.Criterion)
+		}
+		userTurn += "\n内部考察覆盖清单（你出的题必须明确引导学习者回答以下全部维度，尤其是 [必答] 项，绝不可漏问任何 [必答] 维度，也绝不可把具体标准答案/人名/年份/地点/结论直接写进题干）：\n" + rb.String()
+	}
+	userTurn += "\n出题形式要求：优先出简答或概念阐释题，严禁使用 ASCII 下划线 ___ 出填空题；如需设置填空，请使用「（ ？ ）」占位。"
 	ac, err := t.assembleKP(kp, chunks, weak, nil, userTurn, kp.Title,
-		"你是出题导师。每次只出一道聚焦当前知识点的考察题，不追加多题、不提前给答案。")
+		"你是出题导师。每次只出一道聚焦当前知识点的考察题，不追加多题、不提前给答案。优先出简答或概念阐释题，严禁使用 ASCII 下划线 ___ 出填空题（如需填空请用「（ ？ ）」）。")
 	if err != nil {
 		return AskQuestionResult{}, err
 	}
@@ -303,7 +407,7 @@ func (t *Tutor) AskQuestion(ctx context.Context, req AskQuestionRequest) (AskQue
 	} else if content, err = t.chat(ctx, ac.Messages, 0.3, false); err != nil {
 		return AskQuestionResult{}, fmt.Errorf("生成考察题失败: %w", err)
 	}
-	question := strings.TrimSpace(content)
+	question := sanitizeMarkdownBlanks(strings.TrimSpace(content))
 	if question == "" {
 		return AskQuestionResult{}, errors.New("模型返回的考察题为空")
 	}
@@ -400,10 +504,10 @@ func (t *Tutor) SubmitAnswer(ctx context.Context, req SubmitAnswerRequest) (Answ
 		}
 		fmt.Fprintf(&rb, "- seq=%d%s: %s\n", r.Seq, flag, r.Criterion)
 	}
-	userTurn := fmt.Sprintf("请依据评分细则逐条判断学习者回答是否命中，只输出 JSON 对象：{\"items\":[{\"seq\":1,\"criterion\":\"...\",\"hit\":true,\"evidence\":\"...\"}],\"feedback\":\"...\"}。\n评分细则：\n%s\n学习者回答：%s",
+	userTurn := fmt.Sprintf("请依据评分细则逐条判断学习者回答是否命中，只输出 JSON 对象：{\"items\":[{\"seq\":1,\"criterion\":\"...\",\"hit\":true,\"evidence\":\"...\"}],\"feedback\":\"...\"}。\n判定要求：\n1. 结合对话历史中实际给出的考察题与评分细则逐条判定：只要学习者对题目所问核心要点表述准确（用原文原话或等价转述均可），即判 hit=true；若某条评分细则根本未被原题问及，请在 evidence 中注明并按宽容原则处理，不要因出题遗漏而冤枉学习者。\n2. 防泄题铁律：若学习者未通过，feedback 严禁直接写出标准答案全文（如具体人名、年份结论、完整标准答案），只允许指出缺了哪些思考维度以及应回看原文哪一页或哪一段。\n评分细则：\n%s\n学习者回答：%s",
 		rb.String(), strings.TrimSpace(req.Answer))
 	ac, err := t.assembleKP(kp, chunks, weak, req.History, userTurn, kp.Title+" "+req.Answer,
-		"你是客观评分员。只依据评分细则逐条判定命中情况，严格输出 JSON，不要放水。")
+		"你是客观评分员。只依据评分细则逐条判定命中情况，严格输出 JSON，不要放水。评分原则：1）结合对话历史中实际给出的考察题与评分细则逐条判定，只要学习者对题目所问核心要点表述准确（用原文原话或等价转述均可），即判 hit=true；若某条评分细则根本未被原题问及，请在 evidence 中注明并按宽容原则处理，不要因出题遗漏而冤枉学习者。2）防泄题铁律：若学习者未通过，feedback 严禁直接写出标准答案全文（如具体人名、年份结论、完整标准答案），只允许指出缺了哪些思考维度以及应回看原文哪一页或哪一段。")
 	if err != nil {
 		return AnswerResult{}, err
 	}

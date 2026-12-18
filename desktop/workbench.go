@@ -255,13 +255,22 @@ func (s *AppState) wbTutorTurn(c *ui.Context, t *ui.Theme, key string, msg *Chat
 			}
 			ui.Text(c, wbTimeLabel(msg.Timestamp)).FontSize(11).TextColor(t.TextMuted).Shrink(0).SingleLine()
 		})
-		markdown.View(c, msg.Body, &msg.MD)
+		markdown.View(c, wbSafeMarkdown(msg.Body), &msg.MD)
 	})
 }
 
 // wbNoteTurn 渲染提示、判定、错误与系统消息：左侧 3px 语义色细条 + 极淡底色，无四边硬框。
 func (s *AppState) wbNoteTurn(c *ui.Context, t *ui.Theme, key string, msg *ChatMessage) {
 	accent := aporisRoleColor(t, msg.Role)
+	// 未通过的裁决（盲区 / 已放弃 / 人工盲区）用琥珀警示色，通过的保持绿色。
+	if msg.Role == "verdict" {
+		switch msg.Badge {
+		case "盲区", "已放弃", "人工盲区":
+			accent = t.Warning
+		default:
+			accent = t.Success
+		}
+	}
 	ui.Row(c).Key(key).FillWidth().Radius(6).Clip().Background(accent.Alpha(0.06)).Children(func() {
 		ui.Box(c).Width(3).FillHeight().Background(accent).Shrink(0)
 		ui.Column(c).Grow(1).Padding(10, 14).Gap(6).Children(func() {
@@ -273,9 +282,123 @@ func (s *AppState) wbNoteTurn(c *ui.Context, t *ui.Theme, key string, msg *ChatM
 				}
 				ui.Text(c, wbTimeLabel(msg.Timestamp)).FontSize(11).TextColor(t.TextMuted).Shrink(0).SingleLine()
 			})
-			markdown.View(c, msg.Body, &msg.MD)
+			markdown.View(c, wbSafeMarkdown(msg.Body), &msg.MD)
 		})
 	})
+}
+
+// ---------- Markdown 填空下划线保护（仅本文件使用） ----------
+
+// wbSafeMarkdown 在送入 Markdown 渲染前保护填空下划线：
+// 跳过围栏代码块（``` / ~~~）与行内反引号，把正文里可能被解析成强调的
+// 连续 ASCII 下划线换成等长全角下划线（＿），避免
+// "____（人物）提出了著名的____" 里的填空被当成加粗而消失。
+// 替换规则：连续下划线长度 >= 3 时一律替换；长度为 2 且两侧都不是
+// ASCII 字母数字时替换（保留 a__b、__init__ 这类写法）。
+func wbSafeMarkdown(src string) string {
+	if !strings.Contains(src, "_") {
+		return src
+	}
+	lines := strings.Split(src, "\n")
+	fenceChar, fenceLen := byte(0), 0
+	for i, line := range lines {
+		if fenceChar != 0 {
+			// 围栏内部原样保留；遇到同字符且不短于开栏的围栏则闭合。
+			if ch, n := wbFenceRun(line); ch == fenceChar && n >= fenceLen {
+				fenceChar, fenceLen = 0, 0
+			}
+			continue
+		}
+		if ch, n := wbFenceRun(line); ch != 0 {
+			fenceChar, fenceLen = ch, n
+			continue
+		}
+		lines[i] = wbSafeMarkdownLine(line)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// wbFenceRun 返回该行行首（忽略缩进）的围栏字符与连续长度；不是围栏时返回 0, 0。
+func wbFenceRun(line string) (byte, int) {
+	s := strings.TrimLeft(line, " \t")
+	if s == "" || (s[0] != '`' && s[0] != '~') {
+		return 0, 0
+	}
+	n := 0
+	for n < len(s) && s[n] == s[0] {
+		n++
+	}
+	if n < 3 {
+		return 0, 0
+	}
+	return s[0], n
+}
+
+// wbSafeMarkdownLine 处理一行正文：行内反引号区间原样保留，其余位置的下划线串按规则替换。
+func wbSafeMarkdownLine(line string) string {
+	var b strings.Builder
+	b.Grow(len(line))
+	i := 0
+	for i < len(line) {
+		switch line[i] {
+		case '`':
+			j := i
+			for j < len(line) && line[j] == '`' {
+				j++
+			}
+			n := j - i
+			// 寻找等长的闭合反引号串；找不到时把该行剩余部分按代码原样保留。
+			end := -1
+			for k := j; k < len(line); k++ {
+				if line[k] != '`' {
+					continue
+				}
+				m := k
+				for m < len(line) && line[m] == '`' {
+					m++
+				}
+				if m-k == n {
+					end = m
+					break
+				}
+				k = m - 1
+			}
+			if end < 0 {
+				b.WriteString(line[i:])
+				return b.String()
+			}
+			b.WriteString(line[i:end])
+			i = end
+		case '_':
+			j := i
+			for j < len(line) && line[j] == '_' {
+				j++
+			}
+			n := j - i
+			var before, after byte
+			if i > 0 {
+				before = line[i-1]
+			}
+			if j < len(line) {
+				after = line[j]
+			}
+			if n >= 3 || (n >= 2 && !wbIsASCIIAlnum(before) && !wbIsASCIIAlnum(after)) {
+				b.WriteString(strings.Repeat("＿", n))
+			} else {
+				b.WriteString(line[i:j])
+			}
+			i = j
+		default:
+			b.WriteByte(line[i])
+			i++
+		}
+	}
+	return b.String()
+}
+
+// wbIsASCIIAlnum 判断一个字节是否为 ASCII 字母或数字（0 视为边界）。
+func wbIsASCIIAlnum(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 // wbStreamingTurn 渲染流式生成中的导师回复：无外框，带呼吸点提示。
@@ -285,7 +408,7 @@ func (s *AppState) wbStreamingTurn(c *ui.Context, t *ui.Theme) {
 			wbPulseDot(c, t.Accent, 6)
 			ui.Text(c, "思考与生成中…").FontSize(11).TextColor(t.TextMuted).SingleLine()
 		})
-		markdown.Stream(c, s.StreamingText, &s.StreamingMD)
+		markdown.Stream(c, wbSafeMarkdown(s.StreamingText), &s.StreamingMD)
 	})
 }
 

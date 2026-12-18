@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/png"
@@ -11,11 +12,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/xiaomai1011/pedagogy-harness/core/engine"
+	"github.com/xiaomai1011/pedagogy-harness/core/guardrail"
 	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	"github.com/xiaomai1011/pedagogy-harness/core/pedagogy"
 )
 
 func settle(st *AppState) {
@@ -746,6 +750,131 @@ func TestExtractPageNumber(t *testing.T) {
 		if got := extractPageNumber(tc.locator, tc.chunkPage); got != tc.want {
 			t.Errorf("extractPageNumber(%q, %d) = %d, want %d", tc.locator, tc.chunkPage, got, tc.want)
 		}
+	}
+}
+
+func TestFormatVerdictBodyDoesNotLeakMissedAnswers(t *testing.T) {
+	secret := "标准答案：1950 年某人提出某测试"
+	res := pedagogy.AnswerResult{
+		Verdict: guardrail.GradeVerdict{
+			Passed: false, Score: 0.33, HitCount: 1, TotalCount: 3,
+			MissedMustHit: []string{secret, "另一条标准答案全文"},
+			Feedback:      "请补充缺失的思考维度并回看原文第 2 页。",
+		},
+		Outcome: pedagogy.MasteryOutcome{NewStatus: memory.StatusWeakness, Reason: "rubric_miss"},
+	}
+	body := formatVerdictBody(res)
+	if strings.Contains(body, secret) || strings.Contains(body, "另一条标准答案全文") {
+		t.Fatalf("verdict body leaked missed must-hit answers: %s", body)
+	}
+	if !strings.Contains(body, "尚有 2 条必答要点未完整覆盖") || !strings.Contains(body, "Harness 透视") {
+		t.Fatalf("verdict body missing guidance: %s", body)
+	}
+	if !strings.Contains(body, "掌握裁决：盲区（原因：rubric_miss）") || !strings.Contains(body, "反馈：") {
+		t.Fatalf("verdict body missing existing fields: %s", body)
+	}
+
+	mastered := res
+	mastered.Outcome.NewStatus = memory.StatusMastered
+	if body := formatVerdictBody(mastered); strings.Contains(body, "尚有") {
+		t.Fatalf("mastered verdict should not show missed summary: %s", body)
+	}
+}
+
+func TestSubmitAnswerAsyncPassesHistoryWithoutDuplicatingCurrentAnswer(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+
+	st.LoadSampleMaterialAsync()
+	settle(st)
+	tcpKP, ok := findKPByTitle(st, "TCP")
+	if !ok {
+		t.Fatalf("未找到 TCP 考点: %+v", st.KnowledgePoints)
+	}
+	st.SelectKP(tcpKP.ID)
+
+	st.Messages = append(st.Messages,
+		st.newMessage("tutor", "考察题", "历史考察题标记：请说明三次握手的作用。", "出题"),
+		st.newMessage("system", "系统消息", "系统噪声不应进入历史", ""),
+		st.newMessage("hint", "L1 提示", "历史提示标记：回看原文第一段。", ""),
+		st.newMessage("verdict", "评分结果", "历史评分噪声不应进入历史", ""),
+	)
+	history := st.buildContextHistory()
+	if len(history) != 2 {
+		t.Fatalf("buildContextHistory 应仅保留 tutor/hint/user 消息，实际 %d: %+v", len(history), history)
+	}
+	for _, turn := range history {
+		if turn.Role != "assistant" {
+			t.Fatalf("tutor/hint 应映射为 assistant 角色: %+v", turn)
+		}
+	}
+
+	var mu sync.Mutex
+	var captured []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		if captured == nil {
+			captured = body
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"{\"items\":[{\"seq\":1,\"criterion\":\"c1\",\"hit\":true,\"evidence\":\"e1\"},{\"seq\":2,\"criterion\":\"c2\",\"hit\":true,\"evidence\":\"e2\"},{\"seq\":3,\"criterion\":\"c3\",\"hit\":true,\"evidence\":\"e3\"}],\"feedback\":\"回答覆盖主要要点。\"}"},"finish_reason":"stop"}]}`)
+	}))
+	defer srv.Close()
+
+	st.Cfg.ProviderMode = "openai"
+	st.Cfg.BaseURL = srv.URL + "/v1"
+	st.Cfg.Model = "test-model"
+	st.Cfg.SupportsVision = "no"
+	if err := st.ReloadHarness(); err != nil {
+		t.Fatalf("ReloadHarness: %v", err)
+	}
+
+	const answerMarker = "当前作答唯一标记XYZ"
+	st.AnswerInput = answerMarker
+	st.SubmitAnswerAsync()
+	settle(st)
+	if st.ErrorBanner != "" {
+		t.Fatalf("SubmitAnswerAsync 出错: %s", st.ErrorBanner)
+	}
+
+	mu.Lock()
+	raw := append([]byte(nil), captured...)
+	mu.Unlock()
+	if len(raw) == 0 {
+		t.Fatal("未捕获到评分请求")
+	}
+	var payload struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("解析评分请求失败: %v body=%s", err, raw)
+	}
+	var all strings.Builder
+	for _, m := range payload.Messages {
+		all.WriteString(m.Content)
+		all.WriteString("\n")
+	}
+	text := all.String()
+	if !strings.Contains(text, "历史考察题标记：请说明三次握手的作用。") {
+		t.Fatalf("评分请求未包含出题历史: %s", text)
+	}
+	if !strings.Contains(text, "历史提示标记：回看原文第一段。") {
+		t.Fatalf("评分请求未包含提示历史: %s", text)
+	}
+	if strings.Contains(text, "系统噪声不应进入历史") || strings.Contains(text, "历史评分噪声不应进入历史") {
+		t.Fatalf("评分请求不应包含 system/verdict 消息: %s", text)
+	}
+	if got := strings.Count(text, answerMarker); got != 1 {
+		t.Fatalf("当前作答应仅出现 1 次（不得同时进入 History 与 Answer），实际 %d 次: %s", got, text)
 	}
 }
 

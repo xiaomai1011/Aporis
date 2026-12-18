@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	hctx "github.com/xiaomai1011/pedagogy-harness/core/context"
 	"github.com/xiaomai1011/pedagogy-harness/core/guardrail"
 	"github.com/xiaomai1011/pedagogy-harness/core/llm"
 	"github.com/xiaomai1011/pedagogy-harness/core/memory"
@@ -434,6 +435,97 @@ func TestManualSetStatus(t *testing.T) {
 	}
 	if eventTypes(t, f.store, "")["manual_status"] != 2 {
 		t.Fatal("expected manual_status events")
+	}
+}
+
+func TestAskQuestionInjectsRubricCoverage(t *testing.T) {
+	f := setup(t, llm.MockReply{Content: "请说明气压与沸点的关系。"})
+	if _, err := f.tutor.AskQuestion(context.Background(), AskQuestionRequest{SessionID: f.sessionID, KPID: f.kpID}); err != nil {
+		t.Fatalf("AskQuestion: %v", err)
+	}
+	calls := f.mock.Calls()
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 model call, got %d", len(calls))
+	}
+	var userText strings.Builder
+	for _, m := range calls[0].Messages {
+		if m.Role != llm.RoleSystem {
+			userText.WriteString(m.TextContent())
+		}
+	}
+	prompt := userText.String()
+	for _, want := range []string{"指出气压随海拔升高而降低", "说明沸点随之降低", "[必答]", "内部考察覆盖清单", "严禁使用 ASCII 下划线"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("AskQuestion prompt missing %q: %s", want, prompt)
+		}
+	}
+}
+
+func TestSanitizeMarkdownBlanks(t *testing.T) {
+	in := "① 1950 年，____（人物）提出了著名的____，该测试的目的是______。\n" +
+		"普通标识符 snake_case 与 my_var_name 保持不变。\n" +
+		"行内代码 `____` 与 `snake_case` 保持不变。\n" +
+		"```go\n" +
+		"func __init__() { x := ____ }\n" +
+		"```\n" +
+		"~~~\n" +
+		"____\n" +
+		"~~~\n"
+	got := sanitizeMarkdownBlanks(in)
+	want := "① 1950 年，＿＿＿＿（人物）提出了著名的＿＿＿＿，该测试的目的是＿＿＿＿＿＿。\n" +
+		"普通标识符 snake_case 与 my_var_name 保持不变。\n" +
+		"行内代码 `____` 与 `snake_case` 保持不变。\n" +
+		"```go\n" +
+		"func __init__() { x := ____ }\n" +
+		"```\n" +
+		"~~~\n" +
+		"____\n" +
+		"~~~\n"
+	if got != want {
+		t.Fatalf("sanitizeMarkdownBlanks mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestAskQuestionSanitizesBlankUnderscores(t *testing.T) {
+	f := setup(t, llm.MockReply{Content: "① 1950 年，____（人物）提出了著名的____，该测试的目的是______。"})
+	res, err := f.tutor.AskQuestion(context.Background(), AskQuestionRequest{SessionID: f.sessionID, KPID: f.kpID})
+	if err != nil {
+		t.Fatalf("AskQuestion: %v", err)
+	}
+	if strings.Contains(res.Question, "____") {
+		t.Fatalf("question still contains ASCII blanks: %q", res.Question)
+	}
+	if !strings.Contains(res.Question, "＿＿＿＿（人物）") || !strings.Contains(res.Question, "目的是＿＿＿＿＿＿") {
+		t.Fatalf("question blanks not converted to full-width: %q", res.Question)
+	}
+}
+
+func TestSubmitAnswerPassesHistoryToProvider(t *testing.T) {
+	f := setup(t, llm.MockReply{Content: allHitJSON})
+	_, err := f.tutor.SubmitAnswer(context.Background(), SubmitAnswerRequest{
+		SessionID: f.sessionID, KPID: f.kpID, Answer: "海拔升高气压降低，沸点降低",
+		History: []hctx.Turn{
+			{Role: llm.RoleUser, Content: "历史提问标记：请出题"},
+			{Role: llm.RoleAssistant, Content: "历史题目标记：为什么高原上水烧不开？"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SubmitAnswer: %v", err)
+	}
+	calls := f.mock.Calls()
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 model call, got %d", len(calls))
+	}
+	var all strings.Builder
+	for _, m := range calls[0].Messages {
+		all.WriteString(m.TextContent())
+		all.WriteString("\n")
+	}
+	text := all.String()
+	for _, want := range []string{"历史提问标记：请出题", "历史题目标记：为什么高原上水烧不开？", "结合对话历史中实际给出的考察题", "防泄题铁律"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("SubmitAnswer provider prompt missing %q: %s", want, text)
+		}
 	}
 }
 
