@@ -106,6 +106,8 @@ type AppConfig struct {
 	DarkMode            bool              `json:"dark_mode"`
 	WebSearchEnabled    bool              `json:"web_search_enabled"`
 	WebSearchProvider   string            `json:"web_search_provider"`
+	TrustedPlugins      map[string]bool   `json:"trusted_plugins,omitempty"`
+	EnabledPlugins      map[string]bool   `json:"enabled_plugins,omitempty"`
 }
 
 func defaultConfigDir() string {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -1520,5 +1521,228 @@ func TestWebSearchConfigAndSecretBoundary(t *testing.T) {
 	data, _ = os.ReadFile(cfgPath)
 	if strings.Contains(string(data), secret) {
 		t.Fatal("清除密钥后 config.json 仍不应出现明文密钥")
+	}
+}
+
+func TestToggleDarkModePersistsImmediately(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+	if !st.Cfg.DarkMode {
+		t.Fatal("默认应为深色主题")
+	}
+	st.ToggleDarkMode()
+	if st.Cfg.DarkMode {
+		t.Fatal("ToggleDarkMode 后 DarkMode 应翻转为 false")
+	}
+	loaded, err := LoadAppConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadAppConfig: %v", err)
+	}
+	if loaded.DarkMode {
+		t.Fatalf("config.json 应已持久化 dark_mode=false: %+v", loaded)
+	}
+	st.ToggleDarkMode()
+	loaded, _ = LoadAppConfig(dir)
+	if !loaded.DarkMode {
+		t.Fatalf("再次切换后应持久化 dark_mode=true: %+v", loaded)
+	}
+}
+
+func TestDeleteKnowledgePointAndSource(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+
+	st.LoadSampleMaterialAsync()
+	settle(st)
+	if len(st.Sources) != 1 || len(st.KnowledgePoints) < 2 {
+		t.Fatalf("初始导入状态异常: sources=%d kps=%d", len(st.Sources), len(st.KnowledgePoints))
+	}
+	kpID := st.SelectedKPID
+	st.PendingRetry = true
+	st.RetryPassedSeqs = []int{1}
+	st.ActiveCheckItems = []pedagogy.QuestionCheckItem{{Seq: 1, Ask: "要点"}}
+	st.DeleteKnowledgePoint(kpID)
+	if st.ErrorBanner != "" {
+		t.Fatalf("DeleteKnowledgePoint 出错: %s", st.ErrorBanner)
+	}
+	if st.StatusBanner != "已删除考点" {
+		t.Fatalf("StatusBanner = %q, want 已删除考点", st.StatusBanner)
+	}
+	for _, kp := range st.KnowledgePoints {
+		if kp.ID == kpID {
+			t.Fatalf("已删除考点仍在列表: %s", kpID)
+		}
+	}
+	if st.SelectedKPID == kpID || st.SelectedKPID == "" {
+		t.Fatalf("删除当前考点后应切到剩余第一个考点: %q", st.SelectedKPID)
+	}
+	if st.PendingRetry || len(st.RetryPassedSeqs) != 0 || len(st.ActiveCheckItems) != 0 {
+		t.Fatalf("删除考点后应重置重试状态: pending=%v seqs=%v items=%d", st.PendingRetry, st.RetryPassedSeqs, len(st.ActiveCheckItems))
+	}
+
+	// 导入第二份资料后删除当前资料，应自动切到剩余第一份。
+	st.importBytesAsync("第二份.md", []byte("# 操作系统\n\n## 死锁\n\n死锁需要互斥、占有并等待、不可抢占、循环等待四个条件。\n"), "正在导入…")
+	settle(st)
+	if len(st.Sources) != 2 {
+		t.Fatalf("导入第二份后资料数 = %d, want 2", len(st.Sources))
+	}
+	firstSelected := st.SelectedSourceID
+	st.DeleteSource(firstSelected)
+	if st.ErrorBanner != "" {
+		t.Fatalf("DeleteSource 出错: %s", st.ErrorBanner)
+	}
+	if st.StatusBanner != "已删除资料" {
+		t.Fatalf("StatusBanner = %q, want 已删除资料", st.StatusBanner)
+	}
+	if len(st.Sources) != 1 || st.SelectedSourceID != st.Sources[0].ID {
+		t.Fatalf("删除后应切到剩余资料: sources=%d selected=%q", len(st.Sources), st.SelectedSourceID)
+	}
+	if st.SelectedSourceID == firstSelected {
+		t.Fatalf("SelectedSourceID 不应仍指向已删除资料")
+	}
+
+	// 删除最后一份资料后应清空工作台状态。
+	lastID := st.SelectedSourceID
+	st.DeleteSource(lastID)
+	if len(st.Sources) != 0 {
+		t.Fatalf("最后一份资料删除后 Sources 应为空: %+v", st.Sources)
+	}
+	if st.SelectedSourceID != "" || len(st.KnowledgePoints) != 0 || len(st.Messages) != 0 || len(st.SourceSessions) != 0 || st.ActiveSession != nil || st.PDFFileAvailable {
+		t.Fatalf("删除最后一份资料后状态未清空: src=%q kps=%d msgs=%d sessions=%d active=%v pdf=%v",
+			st.SelectedSourceID, len(st.KnowledgePoints), len(st.Messages), len(st.SourceSessions), st.ActiveSession, st.PDFFileAvailable)
+	}
+}
+
+func buildTestDOCX(t *testing.T) []byte {
+	t.Helper()
+	doc := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+		`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>计算机网络基础</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>TCP 建立连接需要三次握手：客户端发送 SYN，服务端回复 SYN+ACK，客户端再发送 ACK。</w:t></w:r></w:p>` +
+		`<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>DNS 解析过程</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>DNS 将域名解析为 IP 地址：浏览器先检查本地缓存，再依次询问根、顶级与权威域名服务器。</w:t></w:r></w:p>` +
+		`</w:body></w:document>`
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, content := range map[string]string{
+		"[Content_Types].xml": `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>`,
+		"word/document.xml":   doc,
+	} {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip create %s: %v", name, err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatalf("zip write %s: %v", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestImportFileAsyncDOCX(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+
+	path := filepath.Join(dir, "notes.docx")
+	if err := os.WriteFile(path, buildTestDOCX(t), 0o644); err != nil {
+		t.Fatalf("写入 docx 失败: %v", err)
+	}
+	st.ImportFileAsync(path)
+	settle(st)
+	if st.ErrorBanner != "" {
+		t.Fatalf("导入 docx 失败: %s", st.ErrorBanner)
+	}
+	if len(st.Sources) != 1 || st.Sources[0].SourceType != "docx" {
+		t.Fatalf("docx 资料状态不符: %+v", st.Sources)
+	}
+	if len(st.Chunks) == 0 {
+		t.Fatal("docx 导入后切片不应为空")
+	}
+	if len(st.KnowledgePoints) == 0 {
+		t.Fatalf("docx 导入后应抽取考点: messages=%+v", st.Messages)
+	}
+}
+
+func TestCapabilityPluginTrustGateAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	pluginDir := filepath.Join(dir, "plugins", "demo-plugin")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	manifest := "id: demo-plugin\nname: 演示插件\nversion: 0.1.0\nkind: exporter\ncommand: [\"go\", \"run\", \".\"]\n"
+	if err := os.WriteFile(filepath.Join(pluginDir, "plugin.yaml"), []byte(manifest), 0o644); err != nil {
+		t.Fatalf("写入插件清单失败: %v", err)
+	}
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+
+	if len(st.PluginCatalog) == 0 {
+		t.Fatal("PluginCatalog 应包含官方目录")
+	}
+	found := false
+	for _, p := range st.CapabilityPlugins {
+		if p.Manifest.ID == "demo-plugin" {
+			found = true
+			if p.Trusted || p.Enabled || p.CanExecute() {
+				t.Fatalf("外部插件默认必须未信任且未启用: %+v", p)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("未发现配置目录下的插件: %+v", st.CapabilityPlugins)
+	}
+
+	// 未信任时调用必须直接拒绝，不启动子进程。
+	st.PingCapabilityPluginAsync("demo-plugin")
+	if st.ErrorBanner == "" {
+		t.Fatal("未信任插件调用应被拒绝并设置 ErrorBanner")
+	}
+	if st.Busy {
+		t.Fatal("被拒绝的插件调用不应进入后台任务")
+	}
+
+	// 未信任时即使传 enabled=true 也必须强制不启用。
+	st.SetPluginTrustAndEnable("demo-plugin", false, true)
+	if st.ErrorBanner != "" {
+		t.Fatalf("SetPluginTrustAndEnable 出错: %s", st.ErrorBanner)
+	}
+	loaded, err := LoadAppConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadAppConfig: %v", err)
+	}
+	if loaded.TrustedPlugins["demo-plugin"] || loaded.EnabledPlugins["demo-plugin"] {
+		t.Fatalf("未信任插件应持久化为未信任且未启用: %+v", loaded)
+	}
+
+	st.SetPluginTrustAndEnable("demo-plugin", true, true)
+	loaded, err = LoadAppConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadAppConfig: %v", err)
+	}
+	if !loaded.TrustedPlugins["demo-plugin"] || !loaded.EnabledPlugins["demo-plugin"] {
+		t.Fatalf("信任并启用后应落盘: %+v", loaded)
+	}
+	for _, p := range st.CapabilityPlugins {
+		if p.Manifest.ID == "demo-plugin" && (!p.Trusted || !p.Enabled || !p.CanExecute()) {
+			t.Fatalf("内存中插件状态未同步: %+v", p)
+		}
 	}
 }

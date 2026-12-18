@@ -175,6 +175,47 @@ func TestSourceChunkKPRubricAndCascade(t *testing.T) {
 	}
 }
 
+func TestDeleteKnowledgePointCascadeAndNotFound(t *testing.T) {
+	st := openTestStore(t)
+	src, err := st.SaveSource(Source{Title: "数据库", Subject: "数据库"})
+	if err != nil {
+		t.Fatalf("SaveSource: %v", err)
+	}
+	kp, err := st.SaveKnowledgePoint(KnowledgePoint{SourceID: src.ID, Subject: "数据库", Title: "事务隔离级别", Enabled: true})
+	if err != nil {
+		t.Fatalf("SaveKnowledgePoint: %v", err)
+	}
+	keep, err := st.SaveKnowledgePoint(KnowledgePoint{SourceID: src.ID, Subject: "数据库", Title: "索引", Enabled: true})
+	if err != nil {
+		t.Fatalf("SaveKnowledgePoint(keep): %v", err)
+	}
+	if err := st.ReplaceRubricItems(kp.ID, []RubricItem{{Seq: 1, Criterion: "说出四种隔离级别", Weight: 1, MustHit: true}}); err != nil {
+		t.Fatalf("ReplaceRubricItems: %v", err)
+	}
+	if _, err := st.RecordWeakness(Weakness{KPID: kp.ID, SourceID: src.ID, Subject: "数据库", Title: "事务隔离级别", Reason: "混淆幻读"}); err != nil {
+		t.Fatalf("RecordWeakness: %v", err)
+	}
+
+	if err := st.DeleteKnowledgePoint(kp.ID); err != nil {
+		t.Fatalf("DeleteKnowledgePoint: %v", err)
+	}
+	if _, err := st.GetKnowledgePoint(kp.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("删除后知识点应不存在: %v", err)
+	}
+	if items, err := st.ListRubricItems(kp.ID); err != nil || len(items) != 0 {
+		t.Fatalf("rubric_items 应级联清理: %+v err=%v", items, err)
+	}
+	if weaknesses, err := st.ListWeaknesses(WeaknessFilter{KPID: kp.ID}); err != nil || len(weaknesses) != 0 {
+		t.Fatalf("weaknesses 应级联清理: %+v err=%v", weaknesses, err)
+	}
+	if got, err := st.GetKnowledgePoint(keep.ID); err != nil || got.ID != keep.ID {
+		t.Fatalf("其他知识点不应受影响: %+v err=%v", got, err)
+	}
+	if err := st.DeleteKnowledgePoint("missing-kp"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("删除不存在知识点应返回 ErrNoRows: %v", err)
+	}
+}
+
 func TestWeaknessLifecycleAndMarkdownSync(t *testing.T) {
 	st := openTestStore(t)
 	baseDir := t.TempDir()

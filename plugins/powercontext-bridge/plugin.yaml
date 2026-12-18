@@ -1,0 +1,11 @@
+id: powercontext-bridge
+name: PowerContext 记忆同步桥
+version: 0.1.0
+description: 将 Aporis 的活跃盲区与速查卡同步到本机 PowerContext 服务，不可达时优雅降级为本地 JSON 快照。
+author: Aporis
+kind: memory_sync
+command: ["go", "run", "."]
+permissions: ["local_http"]
+timeout_seconds: 10
+homepage: https://github.com/xiaomai1011/pedagogy-harness
+builtin: true

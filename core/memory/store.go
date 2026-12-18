@@ -100,6 +100,22 @@ func (s *Store) SaveSource(src Source) (Source, error) {
 	return src, err
 }
 
+// DeleteSource 删除指定资料；依赖外键级联清理其 chunks 与 knowledge_points。
+func (s *Store) DeleteSource(id string) error {
+	res, err := s.db.Exec(`DELETE FROM sources WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return notFound("资料", id)
+	}
+	return nil
+}
+
 // GetSource 按 ID 读取资料。
 func (s *Store) GetSource(id string) (Source, error) {
 	src, err := scanSource(s.db.QueryRow(`SELECT `+sourceCols+` FROM sources WHERE id = ?`, id))
@@ -221,6 +237,22 @@ func (s *Store) GetKnowledgePoint(id string) (KnowledgePoint, error) {
 		return kp, notFound("知识点", id)
 	}
 	return kp, err
+}
+
+// DeleteKnowledgePoint 删除指定知识点；依赖外键级联清理其 rubric_items 与 weaknesses。
+func (s *Store) DeleteKnowledgePoint(id string) error {
+	res, err := s.db.Exec(`DELETE FROM knowledge_points WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return notFound("知识点", id)
+	}
+	return nil
 }
 
 // ListKnowledgePoints 按过滤条件列出知识点。

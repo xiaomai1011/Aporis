@@ -102,6 +102,9 @@ func ingestBytes(name string, data []byte, opts Options) (*Result, error) {
 	case ext == ".pdf":
 		src.SourceType = TypePDF
 		return parsePDF(data, src, opts)
+	case ext == ".docx":
+		src.SourceType = TypeDOCX
+		return parseDOCX(data, src, opts)
 	case imageExts[ext]:
 		return buildImageResult(data, src, opts)
 	default:

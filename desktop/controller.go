@@ -157,7 +157,10 @@ type AppState struct {
 	SelectedCardID  string
 
 	// 插件状态
-	AllPacks []plugin.RulePack
+	AllPacks          []plugin.RulePack
+	CapabilityPlugins []plugin.InstalledPlugin
+	PluginCatalog     []plugin.CatalogEntry
+	PluginStatuses    map[string]string
 
 	// 内部字段
 	configDir        string
@@ -205,6 +208,7 @@ func NewAppState(opts StateOptions) (*AppState, error) {
 		sourceImages:     map[string][]byte{},
 		sourceImageInfos: map[string]string{},
 		sessionMessages:  map[string][]ChatMessage{},
+		PluginStatuses:   map[string]string{},
 		PDFViewMode:      "pdf",
 		PDFPage:          1,
 	}
@@ -236,6 +240,7 @@ func NewAppState(opts StateOptions) (*AppState, error) {
 		return nil, err
 	}
 	st.RefreshAll()
+	st.RefreshCapabilityPlugins()
 	if st.Cfg.ProviderMode == "openai" || st.Cfg.ProviderMode == "ollama" {
 		st.FetchModelsAsync()
 	}
@@ -1540,13 +1545,16 @@ func (s *AppState) OpenImportFileDialog() {
 	paths, err := openDialogSafe(mygo.OpenDialogOptions{
 		Parent: s.window,
 		Title:  "选择学习资料",
-		Filters: []mygo.FileFilter{{
-			Name: "支持的学习资料",
-			Extensions: []string{
-				"md", "markdown", "txt", "pdf", "png", "jpg", "jpeg", "webp", "gif",
-				"go", "py", "js", "ts", "json", "yaml", "yml",
+		Filters: []mygo.FileFilter{
+			{
+				Name: "支持的学习资料",
+				Extensions: []string{
+					"md", "markdown", "txt", "pdf", "docx", "png", "jpg", "jpeg", "webp", "gif",
+					"go", "py", "js", "ts", "json", "yaml", "yml",
+				},
 			},
-		}},
+			{Name: "Word (*.docx)", Extensions: []string{"docx"}},
+		},
 	})
 	if err != nil {
 		s.ErrorBanner = "打开文件选择框失败：" + err.Error()
@@ -2389,6 +2397,138 @@ func (s *AppState) ManualOverrideKP(kpID string, status memory.MasteryStatus, re
 	s.StatusBanner = "已人工改判为：" + s.StatusLabel(status)
 }
 
+// ToggleDarkMode 翻转深/浅色主题并立即落盘，保证重启后保留用户选择。
+func (s *AppState) ToggleDarkMode() {
+	s.Cfg.DarkMode = !s.Cfg.DarkMode
+	s.saveConfig()
+}
+
+// closePDFWebViewSafely 销毁当前内嵌 PDF WebView（若存在），并吞掉平台销毁异常。
+func (s *AppState) closePDFWebViewSafely() {
+	if s.PDFWebView == nil {
+		return
+	}
+	wv := s.PDFWebView
+	s.PDFWebView = nil
+	func() {
+		defer func() { _ = recover() }()
+		if !wv.IsDestroyed() {
+			wv.Destroy()
+		}
+	}()
+}
+
+// DeleteSource 删除指定资料并清理工作台、会话缓存与列表状态。
+func (s *AppState) DeleteSource(sourceID string) {
+	if s.harness == nil {
+		s.ErrorBanner = "Harness 尚未初始化"
+		return
+	}
+	sourceID = strings.TrimSpace(sourceID)
+	if sourceID == "" {
+		s.ErrorBanner = "资料 ID 不能为空"
+		return
+	}
+	wasSelected := sourceID == s.SelectedSourceID
+	if wasSelected {
+		s.closePDFWebViewSafely()
+		s.PDFFileAvailable = false
+	}
+	// 清理该资料下所有学习会话的内存消息缓存。
+	sessionIDs := map[string]bool{}
+	for _, sess := range s.SourceSessions {
+		if sess.SourceID == sourceID {
+			sessionIDs[sess.ID] = true
+		}
+	}
+	if all, err := s.harness.ListSessions(""); err == nil {
+		for _, sess := range all {
+			if sess.SourceID == sourceID {
+				sessionIDs[sess.ID] = true
+			}
+		}
+	}
+	delete(s.sourceImages, sourceID)
+	delete(s.sourceImageInfos, sourceID)
+
+	if err := s.harness.DeleteSource(sourceID); err != nil {
+		s.ErrorBanner = "删除资料失败：" + err.Error()
+		return
+	}
+	if sources, err := s.harness.ListSources(""); err == nil {
+		s.Sources = sources
+	} else {
+		s.ErrorBanner = "读取资料列表失败：" + err.Error()
+	}
+	if wasSelected {
+		if len(s.Sources) > 0 {
+			s.selectSourceInternal(s.Sources[0].ID, true)
+		} else {
+			s.SelectedSourceID = ""
+			s.SelectedKPID = ""
+			s.Chunks = nil
+			s.KnowledgePoints = nil
+			s.Messages = nil
+			s.ActiveCheckItems = nil
+			s.SourceSessions = nil
+			s.ActiveSession = nil
+			s.PDFFileAvailable = false
+			s.PDFWebView = nil
+			s.PDFPage = 1
+			s.SourceImage = nil
+			s.SourceImageInfo = ""
+			s.CurrentHintLevel = 0
+			s.PendingRetry = false
+			s.RetryPassedSeqs = nil
+			s.StreamingText = ""
+			s.AnswerInput = ""
+			s.FreeAskExcerpt = ""
+			s.FreeAskQuestion = ""
+			s.chunkLines = map[string]int{}
+			s.SourceEditor = &editor.State{Buffer: editor.NewBuffer(""), ReadOnly: true, SoftWrap: true}
+		}
+	}
+	// 切换资料后再次清理已删除资料的会话缓存，避免被 saveCurrentSessionMessages 回写。
+	for id := range sessionIDs {
+		delete(s.sessionMessages, id)
+	}
+	s.refreshWeaknessesInternal()
+	s.searchQuickRefInternal()
+	s.ErrorBanner = ""
+	s.StatusBanner = "已删除资料"
+}
+
+// DeleteKnowledgePoint 删除指定考点并刷新当前资料的考点列表与相关状态。
+func (s *AppState) DeleteKnowledgePoint(kpID string) {
+	if s.harness == nil {
+		s.ErrorBanner = "Harness 尚未初始化"
+		return
+	}
+	kpID = strings.TrimSpace(kpID)
+	if kpID == "" {
+		s.ErrorBanner = "知识点 ID 不能为空"
+		return
+	}
+	wasSelected := kpID == s.SelectedKPID
+	if err := s.harness.DeleteKnowledgePoint(kpID); err != nil {
+		s.ErrorBanner = "删除考点失败：" + err.Error()
+		return
+	}
+	if wasSelected {
+		s.SelectedKPID = ""
+	}
+	s.reloadKPsForSourceInternal(s.SelectedSourceID)
+	s.PendingRetry = false
+	s.RetryPassedSeqs = nil
+	s.ActiveCheckItems = nil
+	if kp, ok := findKP(s.KnowledgePoints, s.SelectedKPID); ok {
+		s.scrollToChunk(kp.ChunkID)
+	}
+	s.refreshWeaknessesInternal()
+	s.ErrorBanner = ""
+	s.StatusBanner = "已删除考点"
+}
+
 // ---------- 盲区中心 ----------
 
 // RefreshWeaknesses 按当前学科与是否显示已解决过滤刷新盲区列表。
@@ -2747,6 +2887,201 @@ func (s *AppState) ExportRulePackDialog(pack plugin.RulePack) {
 	}
 	s.ErrorBanner = ""
 	s.StatusBanner = "已导出规则包：" + path
+}
+
+// ---------- 外部能力插件 ----------
+
+func findCapabilityPlugin(plugins []plugin.InstalledPlugin, pluginID string) (plugin.InstalledPlugin, bool) {
+	for _, p := range plugins {
+		if p.Manifest.ID == pluginID {
+			return p, true
+		}
+	}
+	return plugin.InstalledPlugin{}, false
+}
+
+// RefreshCapabilityPlugins 扫描配置目录、可执行文件同级/上级与工作目录的 plugins 子目录，
+// 合并持久化信任/启用状态并刷新官方插件目录。
+func (s *AppState) RefreshCapabilityPlugins() {
+	dirs := []string{filepath.Join(s.configDir, "plugins")}
+	if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
+		exeDir := filepath.Dir(exe)
+		dirs = append(dirs, filepath.Join(exeDir, "plugins"), filepath.Join(filepath.Dir(exeDir), "plugins"))
+	}
+	if wd, err := os.Getwd(); err == nil && strings.TrimSpace(wd) != "" {
+		dirs = append(dirs, filepath.Join(wd, "plugins"))
+	}
+	manifests, _ := plugin.DiscoverCapabilityPlugins(dirs...)
+	installed := make([]plugin.InstalledPlugin, 0, len(manifests))
+	for _, m := range manifests {
+		trusted := s.Cfg.TrustedPlugins[m.ID]
+		enabled := s.Cfg.EnabledPlugins[m.ID]
+		if !trusted {
+			enabled = false
+		}
+		installed = append(installed, plugin.InstalledPlugin{
+			Manifest: m,
+			Trusted:  trusted,
+			Enabled:  enabled,
+		})
+	}
+	s.CapabilityPlugins = installed
+	s.PluginCatalog = plugin.BuiltinCatalog()
+}
+
+// SetPluginTrustAndEnable 更新插件信任与启用状态并持久化；未信任时强制不启用。
+func (s *AppState) SetPluginTrustAndEnable(pluginID string, trusted, enabled bool) {
+	pluginID = strings.TrimSpace(pluginID)
+	if pluginID == "" {
+		s.ErrorBanner = "插件 ID 不能为空"
+		return
+	}
+	if !trusted {
+		enabled = false
+	}
+	if s.Cfg.TrustedPlugins == nil {
+		s.Cfg.TrustedPlugins = map[string]bool{}
+	}
+	if s.Cfg.EnabledPlugins == nil {
+		s.Cfg.EnabledPlugins = map[string]bool{}
+	}
+	s.Cfg.TrustedPlugins[pluginID] = trusted
+	s.Cfg.EnabledPlugins[pluginID] = enabled
+	if !s.saveConfig() {
+		return
+	}
+	for i := range s.CapabilityPlugins {
+		if s.CapabilityPlugins[i].Manifest.ID == pluginID {
+			s.CapabilityPlugins[i].Trusted = trusted
+			s.CapabilityPlugins[i].Enabled = enabled
+		}
+	}
+	s.ErrorBanner = ""
+	switch {
+	case trusted && enabled:
+		s.StatusBanner = "已信任并启用插件：" + pluginID
+	case trusted:
+		s.StatusBanner = "已信任插件但未启用：" + pluginID
+	default:
+		s.StatusBanner = "已取消插件信任：" + pluginID
+	}
+}
+
+// PingCapabilityPluginAsync 在严格通过信任与启用门禁后探测插件连通性。
+func (s *AppState) PingCapabilityPluginAsync(pluginID string) {
+	pluginID = strings.TrimSpace(pluginID)
+	p, ok := findCapabilityPlugin(s.CapabilityPlugins, pluginID)
+	if !ok {
+		s.ErrorBanner = "未找到能力插件：" + pluginID
+		return
+	}
+	if !p.CanExecute() {
+		s.ErrorBanner = "插件未经信任并启用，宿主拒绝执行：" + pluginID
+		return
+	}
+	s.launchOp("正在探测插件连通性…", func(h *engine.Harness, ctx context.Context) {
+		res, err := plugin.Ping(ctx, p.Manifest)
+		if err != nil {
+			s.postFail("插件连通性探测失败", err)
+			return
+		}
+		s.postFinish(func() {
+			if s.PluginStatuses == nil {
+				s.PluginStatuses = map[string]string{}
+			}
+			s.PluginStatuses[pluginID] = fmt.Sprintf("已连通 · v%s（%d ms）", res.Version, res.LatencyMs)
+			s.ErrorBanner = ""
+			s.StatusBanner = "插件已连通：" + p.Manifest.Name
+		})
+	})
+}
+
+// RunCapabilityPluginAsync 在严格通过信任与启用门禁后按插件类型执行导出/记忆同步/连通探测。
+func (s *AppState) RunCapabilityPluginAsync(pluginID string) {
+	pluginID = strings.TrimSpace(pluginID)
+	p, ok := findCapabilityPlugin(s.CapabilityPlugins, pluginID)
+	if !ok {
+		s.ErrorBanner = "未找到能力插件：" + pluginID
+		return
+	}
+	if !p.CanExecute() {
+		s.ErrorBanner = "插件未经信任并启用，宿主拒绝执行：" + pluginID
+		return
+	}
+	notesDir := strings.TrimSpace(s.Cfg.NotesDir)
+	s.launchOp("正在运行能力插件…", func(h *engine.Harness, ctx context.Context) {
+		var summary string
+		switch p.Manifest.Kind {
+		case plugin.KindExporter:
+			cards, err := h.SearchQuickRef("", "", "", 10000)
+			if err != nil {
+				s.postFail("读取速查卡失败", err)
+				return
+			}
+			weaknesses, err := h.ListWeaknesses(memory.WeaknessFilter{Status: memory.WeaknessActive})
+			if err != nil {
+				s.postFail("读取活跃盲区失败", err)
+				return
+			}
+			outPath := filepath.Join(notesDir, "exports", pluginID+".tsv")
+			if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+				s.postFail("创建导出目录失败", err)
+				return
+			}
+			res, err := plugin.ExportCards(ctx, p.Manifest, plugin.ExportRequest{
+				OutputPath:    outPath,
+				QuickRefCards: cards,
+				Weaknesses:    weaknesses,
+			})
+			if err != nil {
+				s.postFail("运行导出插件失败", err)
+				return
+			}
+			summary = strings.TrimSpace(res.Message)
+			if summary == "" {
+				summary = fmt.Sprintf("已导出 %d 张速查卡、%d 条盲区", len(cards), len(weaknesses))
+			}
+		case plugin.KindMemorySync:
+			weaknesses, err := h.ListWeaknesses(memory.WeaknessFilter{Status: memory.WeaknessActive})
+			if err != nil {
+				s.postFail("读取活跃盲区失败", err)
+				return
+			}
+			cards, err := h.SearchQuickRef("", "", "", 10000)
+			if err != nil {
+				s.postFail("读取速查卡失败", err)
+				return
+			}
+			res, err := plugin.SyncMemory(ctx, p.Manifest, plugin.SyncMemoryRequest{
+				Weaknesses:    weaknesses,
+				QuickRefCards: cards,
+				TargetDir:     filepath.Join(notesDir, "sync"),
+			})
+			if err != nil {
+				s.postFail("运行记忆同步插件失败", err)
+				return
+			}
+			summary = strings.TrimSpace(res.Message)
+			if summary == "" {
+				summary = fmt.Sprintf("已同步 %d 条盲区、%d 张速查卡", len(weaknesses), len(cards))
+			}
+		default:
+			res, err := plugin.Ping(ctx, p.Manifest)
+			if err != nil {
+				s.postFail("插件连通性探测失败", err)
+				return
+			}
+			summary = fmt.Sprintf("已连通 · v%s（%d ms）", res.Version, res.LatencyMs)
+		}
+		s.postFinish(func() {
+			if s.PluginStatuses == nil {
+				s.PluginStatuses = map[string]string{}
+			}
+			s.PluginStatuses[pluginID] = summary
+			s.ErrorBanner = ""
+			s.StatusBanner = "插件执行完成：" + p.Manifest.Name
+		})
+	})
 }
 
 // ---------- 设置与规范 ----------

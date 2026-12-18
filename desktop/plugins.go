@@ -21,6 +21,7 @@ func (s *AppState) viewPlugins(c *ui.Context) {
 			s.pluginsPacksSection(c, t, active)
 			s.pluginsGuardSection(c, t, active)
 			s.pluginsCustomSection(c, t)
+			s.pluginsCapabilitySection(c, t)
 		})
 	})
 }
@@ -220,6 +221,181 @@ func (s *AppState) pluginsCustomSection(c *ui.Context, t *ui.Theme) {
 			}
 		})
 	})
+}
+
+// ---------- 区块 4：外部能力插件（plugin.yaml + stdio JSON-RPC） ----------
+
+// pluginsCapabilitySection 渲染外部能力插件管理区：已发现本地插件卡片 + 官方参考目录速览。
+func (s *AppState) pluginsCapabilitySection(c *ui.Context, t *ui.Theme) {
+	pluginsSectionHeader(c, t,
+		"外部能力插件（stdio JSON-RPC）",
+		"通过统一 plugin.yaml 扩展记忆同步、Anki 导出、外部搜索与解析能力；所有外部插件默认未信任，需明确核查权限后启用。",
+		func() {
+			if ui.Button(c, "刷新插件").Clicked() {
+				s.RefreshCapabilityPlugins()
+			}
+		})
+
+	if len(s.CapabilityPlugins) == 0 {
+		pluginsCard(c, t, func() {
+			ui.Text(c, "暂未发现任何外部能力插件。").FontSize(14).Bold()
+			ui.Text(c, "把含 plugin.yaml（或 plugin.json）的插件目录放入 plugins/ 后，点击右上角「刷新插件」即可在此看到并授权。尚未信任的插件不会被宿主执行。").
+				FontSize(12).TextColor(t.TextMuted)
+		})
+	} else {
+		ui.Column(c).FillWidth().Gap(10).Children(func() {
+			for _, p := range s.CapabilityPlugins {
+				s.pluginsCapabilityCard(c, t, p)
+			}
+		})
+	}
+
+	if len(s.PluginCatalog) > 0 {
+		pluginsCard(c, t, func() {
+			ui.Text(c, "官方参考目录").FontSize(14).Bold()
+			ui.Column(c).FillWidth().Gap(6).Children(func() {
+				for _, entry := range s.PluginCatalog {
+					ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
+						ui.Text(c, entry.Name).FontSize(12).Bold()
+						ui.Badge(c, pluginsCapabilityKindLabel(entry.Kind))
+						ui.Text(c, entry.Description).FontSize(12).TextColor(t.TextMuted).Grow(1)
+					})
+				}
+			})
+		})
+	}
+}
+
+// pluginsCapabilityCard 渲染单个外部能力插件卡片：授权状态、权限边界、命令预览与操作。
+func (s *AppState) pluginsCapabilityCard(c *ui.Context, t *ui.Theme, p plugin.InstalledPlugin) {
+	m := p.Manifest
+	id := m.ID
+
+	card := ui.Column(c).FillWidth().Padding(14).Gap(8).Radius(t.Radius).Background(t.Surface)
+	if p.CanExecute() {
+		card = card.Border(1, t.Border)
+	} else {
+		card = card.Border(1, t.Warning)
+	}
+
+	card.Children(func() {
+		// 标题行：名称 + 版本 + 类型徽章 + 授权状态徽章。
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
+			name := strings.TrimSpace(m.Name)
+			if name == "" {
+				name = id
+			}
+			ui.Text(c, name).FontSize(15).Bold()
+			if v := strings.TrimSpace(m.Version); v != "" {
+				ui.Text(c, "v"+v).FontSize(12).TextColor(t.TextMuted)
+			}
+			ui.Badge(c, pluginsCapabilityKindLabel(m.Kind))
+			switch {
+			case p.Trusted && p.Enabled:
+				ui.Badge(c, "已信任并启用").Background(t.Success.Alpha(0.14)).TextColor(t.Success)
+			case p.Trusted:
+				ui.Badge(c, "已信任未启用").Background(t.TextMuted.Alpha(0.14)).TextColor(t.TextMuted)
+			default:
+				ui.Badge(c, "未信任（已拦截执行）").Background(t.Warning.Alpha(0.14)).TextColor(t.Warning)
+			}
+		})
+
+		if desc := strings.TrimSpace(m.Description); desc != "" {
+			ui.Text(c, desc).FontSize(13).TextColor(t.TextMuted)
+		}
+
+		// 权限声明行：启用前让用户看清边界。
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
+			ui.Text(c, "权限：").FontSize(12).TextColor(t.TextMuted)
+			if len(m.Permissions) == 0 {
+				ui.Text(c, "未声明额外权限").FontSize(12).TextColor(t.TextMuted)
+			}
+			for _, perm := range m.Permissions {
+				perm = strings.TrimSpace(perm)
+				if perm == "" {
+					continue
+				}
+				ui.Badge(c, perm).Background(t.Warning.Alpha(0.14)).TextColor(t.Warning)
+			}
+		})
+
+		// 执行命令预览。
+		if len(m.Command) > 0 {
+			ui.Text(c, "执行命令："+strings.Join(m.Command, " ")).
+				FontSize(12).TextColor(t.TextMuted).Font("monospace").MaxLines(2)
+		}
+
+		if status := strings.TrimSpace(s.PluginStatuses[id]); status != "" {
+			ui.Text(c, "执行结果："+status).FontSize(12).TextColor(t.Success)
+		}
+		if lastErr := strings.TrimSpace(p.LastError); lastErr != "" {
+			ui.Text(c, "最近错误："+lastErr).FontSize(12).TextColor(t.Danger)
+		}
+
+		// 操作行。
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
+			switch {
+			case !p.Trusted:
+				if ui.PrimaryButton(c, "信任并启用").Clicked() {
+					s.SetPluginTrustAndEnable(id, true, true)
+				}
+			case p.Enabled:
+				if ui.Button(c, "停用").Clicked() {
+					s.SetPluginTrustAndEnable(id, true, false)
+				}
+				if ui.Button(c, "撤销信任").Clicked() {
+					s.SetPluginTrustAndEnable(id, false, false)
+				}
+			default:
+				if ui.PrimaryButton(c, "启用").Clicked() {
+					s.SetPluginTrustAndEnable(id, true, true)
+				}
+				if ui.Button(c, "撤销信任").Clicked() {
+					s.SetPluginTrustAndEnable(id, false, false)
+				}
+			}
+
+			if ui.Button(c, "连通检测").Disabled(s.Busy || !p.CanExecute()).Clicked() {
+				s.PingCapabilityPluginAsync(id)
+			}
+			if ui.Button(c, pluginsCapabilityRunLabel(m.Kind)).Disabled(s.Busy || !p.CanExecute()).Clicked() {
+				s.RunCapabilityPluginAsync(id)
+			}
+		})
+	})
+}
+
+// pluginsCapabilityKindLabel 把插件类型映射为中文标签。
+func pluginsCapabilityKindLabel(kind string) string {
+	switch strings.TrimSpace(kind) {
+	case plugin.KindMemorySync:
+		return "记忆同步"
+	case plugin.KindExporter:
+		return "导出器"
+	case plugin.KindSearcher:
+		return "搜索源"
+	case plugin.KindIngester:
+		return "解析器"
+	case plugin.CatalogKindRulePack:
+		return "规则包"
+	default:
+		if strings.TrimSpace(kind) == "" {
+			return "未知类型"
+		}
+		return strings.TrimSpace(kind)
+	}
+}
+
+// pluginsCapabilityRunLabel 按插件类型给出执行按钮文案。
+func pluginsCapabilityRunLabel(kind string) string {
+	switch strings.TrimSpace(kind) {
+	case plugin.KindExporter:
+		return "立即导出 TSV"
+	case plugin.KindMemorySync:
+		return "同步记忆"
+	default:
+		return "测试运行"
+	}
 }
 
 // ---------- 板块内共用的小部件 ----------

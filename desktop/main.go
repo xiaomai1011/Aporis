@@ -32,6 +32,12 @@ var collapsedSources = map[string]bool{}
 // maxSidebarSessions 是选中资料下方会话切换条最多展示的最近会话数。
 const maxSidebarSessions = 4
 
+// confirmDeleteSourceID / confirmDeleteKPID 是删除资料/考点的二次确认态：
+// 首次点击只记下待删 ID 并把按钮换成警示红「确认?」，再点一次才真正删除。
+// 切换资料、切换考点或新建对话时顺手清空，避免确认态跨行残留造成误触。
+var confirmDeleteSourceID string
+var confirmDeleteKPID string
+
 // navItem 是侧栏的一个板块入口。
 type navItem struct {
 	tab   string
@@ -158,7 +164,7 @@ func (s *AppState) viewSidebarRail(c *ui.Context, t *ui.Theme) {
 			modeLabel = "深"
 		}
 		if s.ghostButton(c, t, modeLabel, "切换明暗主题", 32, false).Clicked() {
-			s.Cfg.DarkMode = !s.Cfg.DarkMode
+			s.ToggleDarkMode()
 		}
 		if s.ghostButton(c, t, "设", "设置", 32, s.ActiveTab == TabSettings).Clicked() {
 			s.switchTab(TabSettings)
@@ -269,6 +275,8 @@ func (s *AppState) sidebarSourceRow(c *ui.Context, t *ui.Theme, src memory.Sourc
 	row := ui.Row(c).Key("src:"+src.ID).FillWidth().Height(28).Padding(0, 4).Gap(4).
 		AlignItems(ui.Center).Radius(7).Cursor(ui.CursorPointer).
 		OnClick(func() {
+			confirmDeleteSourceID = ""
+			confirmDeleteKPID = ""
 			s.SelectSource(src.ID)
 			s.ActiveTab = TabWorkbench
 		})
@@ -288,6 +296,8 @@ func (s *AppState) sidebarSourceRow(c *ui.Context, t *ui.Theme, src memory.Sourc
 			if selected {
 				collapsedSources[src.ID] = !collapsed
 			} else {
+				confirmDeleteSourceID = ""
+				confirmDeleteKPID = ""
 				s.SelectSource(src.ID)
 				s.ActiveTab = TabWorkbench
 				collapsedSources[src.ID] = false
@@ -299,7 +309,17 @@ func (s *AppState) sidebarSourceRow(c *ui.Context, t *ui.Theme, src memory.Sourc
 		if selected {
 			title.Bold()
 			if s.textButton(c, t, "+新", "为当前资料开启新对话", false).Clicked() {
+				confirmDeleteSourceID = ""
+				confirmDeleteKPID = ""
 				s.StartNewSourceSession(src.ID)
+			}
+			if s.deleteConfirmButton(c, t, confirmDeleteSourceID == src.ID, "删除该资料（需再点一次确认）").Clicked() {
+				if confirmDeleteSourceID == src.ID {
+					confirmDeleteSourceID = ""
+					s.DeleteSource(src.ID)
+				} else {
+					confirmDeleteSourceID = src.ID
+				}
 			}
 		}
 	})
@@ -336,7 +356,7 @@ func (s *AppState) sidebarSessionStrip(c *ui.Context, t *ui.Theme) {
 				at = sess.CreatedAt
 			}
 			if !at.IsZero() {
-				label = at.Format("15:04")
+				label = at.Local().Format("15:04")
 			}
 			tip := "切换到该历史对话"
 			if title := strings.TrimSpace(sess.Title); title != "" {
@@ -357,6 +377,8 @@ func (s *AppState) sidebarKPRow(c *ui.Context, t *ui.Theme, kp memory.KnowledgeP
 
 	item := ui.Row(c).Key("kp:" + kp.ID).FillWidth().Radius(6).
 		Cursor(ui.CursorPointer).OnClick(func() {
+		confirmDeleteSourceID = ""
+		confirmDeleteKPID = ""
 		s.SelectKP(kp.ID)
 		s.ActiveTab = TabWorkbench
 	})
@@ -401,6 +423,14 @@ func (s *AppState) sidebarKPRow(c *ui.Context, t *ui.Theme, kp memory.KnowledgeP
 				if s.textButton(c, t, toggleLabel, "切换该考点是否参与出题", false).Clicked() {
 					s.ToggleKPEnabled(kp.ID, !kp.Enabled)
 				}
+				if selected && s.deleteConfirmButton(c, t, confirmDeleteKPID == kp.ID, "删除该考点（需再点一次确认）").Clicked() {
+					if confirmDeleteKPID == kp.ID {
+						confirmDeleteKPID = ""
+						s.DeleteKnowledgePoint(kp.ID)
+					} else {
+						confirmDeleteKPID = kp.ID
+					}
+				}
 			})
 		})
 	})
@@ -442,7 +472,7 @@ func (s *AppState) sidebarFooter(c *ui.Context, t *ui.Theme) {
 		ui.Row(c).FillWidth().Height(44).Padding(0, 10).Gap(2).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, summary).FontSize(11).TextColor(t.TextMuted).Grow(1).SingleLine()
 			if s.textButton(c, t, modeLabel, "切换明暗主题", false).Clicked() {
-				s.Cfg.DarkMode = !s.Cfg.DarkMode
+				s.ToggleDarkMode()
 			}
 			if s.textButton(c, t, "设置", "设置与 agent.md", s.ActiveTab == TabSettings).Clicked() {
 				s.switchTab(TabSettings)
@@ -481,6 +511,26 @@ func (s *AppState) textButton(c *ui.Context, t *ui.Theme, label, tooltip string,
 	case btn.Hovered():
 		btn.Background(t.SurfaceHover)
 		fg = t.Text
+	}
+	btn.Children(func() {
+		ui.Text(c, label).FontSize(11).TextColor(fg).SingleLine()
+	})
+	return btn
+}
+
+// deleteConfirmButton 是删除专用的紧凑文字按钮：默认显示「删」，
+// pending 为 true 时换成警示红的「确认?」，提示再点一次才会真正删除。
+func (s *AppState) deleteConfirmButton(c *ui.Context, t *ui.Theme, pending bool, tooltip string) ui.Element {
+	label, fg := "删", t.TextMuted
+	if pending {
+		label, fg = "确认?", t.Danger
+	}
+	btn := ui.ButtonBase(c).Label(label).Tooltip(tooltip).Padding(3, 6).Radius(5)
+	switch {
+	case btn.Pressed():
+		btn.Background(t.SurfacePressed)
+	case btn.Hovered():
+		btn.Background(t.SurfaceHover)
 	}
 	btn.Children(func() {
 		ui.Text(c, label).FontSize(11).TextColor(fg).SingleLine()

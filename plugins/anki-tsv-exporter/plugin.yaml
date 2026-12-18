@@ -1,0 +1,11 @@
+id: anki-tsv-exporter
+name: Anki TSV 导出器
+version: 0.1.0
+description: 将知识点速查卡与活跃学习盲区导出为标准 Anki 制表符分隔 TSV 文件。
+author: Aporis
+kind: exporter
+command: ["go", "run", "."]
+permissions: ["write_notes"]
+timeout_seconds: 10
+homepage: https://github.com/xiaomai1011/pedagogy-harness
+builtin: true

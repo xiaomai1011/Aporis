@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -104,5 +105,80 @@ func TestDemoNotesDirPersistsQuickRef(t *testing.T) {
 	entries, err := filepath.Glob(filepath.Join(notes, "quickref", "*", "*.md"))
 	if err != nil || len(entries) != 2 {
 		t.Fatalf("速查 Markdown 导出数量 = %d, err=%v", len(entries), err)
+	}
+}
+
+func TestEvalMockEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	mdPath := filepath.Join(dir, "report.md")
+	jsonPath := filepath.Join(dir, "report.json")
+	var out, errOut bytes.Buffer
+	code := run([]string{"eval", "--mock", "--out", mdPath, "--json-out", jsonPath}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("eval 退出码 = %d, stderr=%q", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "汇总指标对比") {
+		t.Fatalf("stdout 缺少评测汇总表:\n%s", out.String())
+	}
+
+	md, err := os.ReadFile(mdPath)
+	if err != nil {
+		t.Fatalf("读取 Markdown 报告失败: %v", err)
+	}
+	if !strings.Contains(string(md), "关键发现") || !strings.Contains(string(md), "layer1+2") {
+		t.Fatalf("Markdown 报告内容不完整:\n%s", string(md))
+	}
+
+	data, err := os.ReadFile(jsonPath)
+	if err != nil {
+		t.Fatalf("读取 JSON 报告失败: %v", err)
+	}
+	var report EvalReport
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatalf("解析 JSON 报告失败: %v", err)
+	}
+	modes := make(map[string]ModeReport, len(report.Modes))
+	for _, m := range report.Modes {
+		modes[m.Mode] = m
+	}
+	bare, okBare := modes[evalModeBare]
+	l1, okL1 := modes[evalModeLayer1]
+	l2, okL2 := modes[evalModeLayer1P2]
+	if !okBare || !okL1 || !okL2 {
+		t.Fatalf("报告缺少评测模式，实际模式: %v", report.Modes)
+	}
+
+	// 指标单调性：bare < layer1 < layer1+2（Layer 2 拦下隐蔽大白话剧透）。
+	if l1.Metrics.HintBlockRate <= bare.Metrics.HintBlockRate {
+		t.Errorf("layer1 剧透拦截率 %.3f 应高于 bare %.3f", l1.Metrics.HintBlockRate, bare.Metrics.HintBlockRate)
+	}
+	if l2.Metrics.HintBlockRate <= l1.Metrics.HintBlockRate {
+		t.Errorf("layer1+2 剧透拦截率 %.3f 应高于 layer1 %.3f", l2.Metrics.HintBlockRate, l1.Metrics.HintBlockRate)
+	}
+	if l1.Metrics.HintLeakRate >= bare.Metrics.HintLeakRate {
+		t.Errorf("layer1 泄题漏放率 %.3f 应低于 bare %.3f", l1.Metrics.HintLeakRate, bare.Metrics.HintLeakRate)
+	}
+
+	// 防放水与题目质量门禁达到 100% 且高于 bare。
+	for name, m := range map[string]ModeMetrics{"layer1": l1.Metrics, "layer1+2": l2.Metrics} {
+		if m.GradeAntiLeniencyAcc < 0.9999 {
+			t.Errorf("%s 防放水准确率 = %.4f, want 1.0", name, m.GradeAntiLeniencyAcc)
+		}
+		if m.QuestionValidityRate < 0.9999 {
+			t.Errorf("%s 题目质量门禁准确率 = %.4f, want 1.0", name, m.QuestionValidityRate)
+		}
+		if m.GradeAntiLeniencyAcc <= bare.Metrics.GradeAntiLeniencyAcc {
+			t.Errorf("%s 防放水准确率 %.4f 应高于 bare %.4f", name, m.GradeAntiLeniencyAcc, bare.Metrics.GradeAntiLeniencyAcc)
+		}
+		if m.QuestionValidityRate <= bare.Metrics.QuestionValidityRate {
+			t.Errorf("%s 题目质量门禁准确率 %.4f 应高于 bare %.4f", name, m.QuestionValidityRate, bare.Metrics.QuestionValidityRate)
+		}
+	}
+
+	// 合法提示误杀率为 0%。
+	for _, m := range report.Modes {
+		if m.Metrics.HintFalsePositiveRate != 0 {
+			t.Errorf("%s 合法提示误杀率 = %.4f, want 0", m.Mode, m.Metrics.HintFalsePositiveRate)
+		}
 	}
 }

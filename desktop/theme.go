@@ -145,6 +145,8 @@ func aporisSourceTypeLabel(sourceType string) string {
 		return "代码"
 	case ingest.TypePDF:
 		return "PDF"
+	case ingest.TypeDOCX:
+		return "DOCX"
 	case ingest.TypeImage:
 		return "图片"
 	default:

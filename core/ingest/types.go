@@ -12,6 +12,7 @@ const (
 	TypeText     = "txt"
 	TypeCode     = "code"
 	TypePDF      = "pdf"
+	TypeDOCX     = "docx"
 	TypeImage    = "image"
 )
 

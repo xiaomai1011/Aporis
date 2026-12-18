@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -703,5 +704,145 @@ func TestIngestFile_OriginPathAndTitle(t *testing.T) {
 	}
 	if _, err := IngestFile(filepath.Join(dir, "missing.txt"), Options{}); err == nil {
 		t.Fatal("expected missing file error")
+	}
+}
+
+// buildDOCX 在内存中构造包含指定 word/document.xml 的最小合法 .docx 文件。
+func buildDOCX(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, content := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip create %s: %v", name, err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatalf("zip write %s: %v", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func buildDOCXDocument(t *testing.T, bodyXML string) []byte {
+	t.Helper()
+	doc := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+		`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">` +
+		`<w:body>` + bodyXML + `</w:body></w:document>`
+	return buildDOCX(t, map[string]string{
+		"[Content_Types].xml": `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>`,
+		"word/document.xml":   doc,
+	})
+}
+
+func TestIngestDOCX_ParagraphsHeadingsTableAndMetadata(t *testing.T) {
+	body := `
+<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>实验报告</w:t></w:r></w:p>
+<w:p><w:r><w:t>第一段</w:t><w:tab/><w:t>带制表符</w:t><w:br/><w:t>换行后</w:t></w:r></w:p>
+<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>数据记录</w:t></w:r></w:p>
+<w:tbl>
+  <w:tr>
+    <w:tc><w:p><w:r><w:t>指标</w:t></w:r></w:p></w:tc>
+    <w:tc><w:p><w:r><w:t>数值</w:t></w:r></w:p></w:tc>
+  </w:tr>
+  <w:tr>
+    <w:tc><w:p><w:r><w:t>温度</w:t></w:r></w:p></w:tc>
+    <w:tc><w:p><w:r><w:t>25℃</w:t></w:r></w:p></w:tc>
+  </w:tr>
+</w:tbl>
+<w:p><w:r><w:t>结论</w:t></w:r></w:p>
+`
+	data := buildDOCXDocument(t, body)
+	res, err := IngestBytes("report.docx", data, Options{Subject: "physics"})
+	if err != nil {
+		t.Fatalf("IngestBytes docx: %v", err)
+	}
+	if res.Source.SourceType != TypeDOCX || res.Source.Title != "report" || res.Source.Subject != "physics" {
+		t.Fatalf("source = %+v", res.Source)
+	}
+	if len(res.Chunks) != 2 {
+		t.Fatalf("chunks = %d, want 2: %+v", len(res.Chunks), res.Chunks)
+	}
+	c0, c1 := res.Chunks[0], res.Chunks[1]
+	if c0.Heading != "实验报告" {
+		t.Fatalf("chunk0 heading = %q", c0.Heading)
+	}
+	if !strings.Contains(c0.Content, "# 实验报告") ||
+		!strings.Contains(c0.Content, "第一段\t带制表符") ||
+		!strings.Contains(c0.Content, "\n换行后") {
+		t.Fatalf("chunk0 content = %q", c0.Content)
+	}
+	if c0.StartLine != 1 || c0.EndLine != 4 {
+		t.Fatalf("chunk0 lines = %d-%d, want 1-4", c0.StartLine, c0.EndLine)
+	}
+	if c1.Heading != "实验报告 > 数据记录" {
+		t.Fatalf("chunk1 heading = %q", c1.Heading)
+	}
+	for _, want := range []string{"## 数据记录", "指标 | 数值", "温度 | 25℃", "结论"} {
+		if !strings.Contains(c1.Content, want) {
+			t.Fatalf("chunk1 missing %q in %q", want, c1.Content)
+		}
+	}
+	if c1.StartLine != 6 || c1.EndLine != 11 {
+		t.Fatalf("chunk1 lines = %d-%d, want 6-11", c1.StartLine, c1.EndLine)
+	}
+	for i, ch := range res.Chunks {
+		if ch.ByteLen != len(ch.Content) || ch.Seq != i+1 {
+			t.Fatalf("chunk %d invalid: %+v", i, ch)
+		}
+	}
+	var meta map[string]int
+	if err := json.Unmarshal([]byte(res.Source.MetadataJSON), &meta); err != nil {
+		t.Fatalf("metadata: %v (%s)", err, res.Source.MetadataJSON)
+	}
+	if meta["paragraphs"] != 4 || meta["tables"] != 1 || meta["headings"] != 2 {
+		t.Fatalf("metadata = %v", meta)
+	}
+}
+
+func TestDOCXHeadingLevels(t *testing.T) {
+	cases := map[string]int{
+		"Heading1":  1,
+		"Heading6":  6,
+		"heading 2": 2,
+		"3":         3,
+		"标题 4":      4,
+		"Title":     1,
+		"Subtitle":  2,
+		"Normal":    0,
+		"":          0,
+	}
+	for style, want := range cases {
+		if got := docxHeadingLevel(style); got != want {
+			t.Fatalf("docxHeadingLevel(%q) = %d, want %d", style, got, want)
+		}
+	}
+}
+
+func TestIngestDOCX_EmptyCorruptMissingAndOversized(t *testing.T) {
+	// 空文档（仅空段落）应返回 ErrEmptyContent。
+	empty := buildDOCXDocument(t, `<w:p><w:r><w:t>   </w:t></w:r></w:p>`)
+	if _, err := IngestBytes("empty.docx", empty, Options{}); !errors.Is(err, ErrEmptyContent) {
+		t.Fatalf("empty docx err = %v, want ErrEmptyContent", err)
+	}
+
+	// 损坏的 zip。
+	if _, err := IngestBytes("bad.docx", []byte("not a zip file"), Options{}); err == nil || !strings.Contains(err.Error(), "DOCX") {
+		t.Fatalf("corrupt docx err = %v", err)
+	}
+
+	// 缺少 word/document.xml。
+	missing := buildDOCX(t, map[string]string{"word/styles.xml": `<w:styles/>`})
+	if _, err := IngestBytes("missing.docx", missing, Options{}); err == nil || !strings.Contains(err.Error(), "word/document.xml") {
+		t.Fatalf("missing document.xml err = %v", err)
+	}
+
+	// 超限保护（Zip Bomb / 超大 document.xml）。
+	big := buildDOCXDocument(t, `<w:p><w:r><w:t>`+strings.Repeat("长文本", 200)+`</w:t></w:r></w:p>`)
+	if _, err := IngestBytes("big.docx", big, Options{MaxTextBytes: 128}); err == nil || !strings.Contains(err.Error(), "上限") {
+		t.Fatalf("oversized docx err = %v", err)
 	}
 }

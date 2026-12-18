@@ -326,6 +326,16 @@ func (h *Harness) ListWeaknessSubjects() ([]string, error) {
 	return h.store.ListWeaknessSubjects()
 }
 
+// DeleteSource 转发删除资料（级联清理切片与知识点）。
+func (h *Harness) DeleteSource(sourceID string) error {
+	return h.store.DeleteSource(sourceID)
+}
+
+// DeleteKnowledgePoint 转发删除知识点（级联清理评分细则与盲区）。
+func (h *Harness) DeleteKnowledgePoint(kpID string) error {
+	return h.store.DeleteKnowledgePoint(kpID)
+}
+
 // ListKnowledgePoints 转发知识点查询。
 func (h *Harness) ListKnowledgePoints(f memory.KPFilter) ([]memory.KnowledgePoint, error) {
 	return h.store.ListKnowledgePoints(f)
