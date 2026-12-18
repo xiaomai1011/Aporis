@@ -346,9 +346,97 @@ func TestFallbackSearcherEmptyProviderWarning(t *testing.T) {
 	}
 }
 
+type blockingSearcher struct {
+	name  string
+	delay time.Duration
+}
+
+func (s *blockingSearcher) Name() string { return s.name }
+
+func (s *blockingSearcher) Search(ctx context.Context, query string, maxResults int) ([]SearchResult, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(s.delay):
+		return nil, nil
+	}
+}
+
+func TestFallbackSearcherChildTimeoutLetsNextTakeOver(t *testing.T) {
+	second := &stubSearcher{
+		name:    "backup",
+		results: []SearchResult{{Title: "接管结果", URL: "https://example.com/ok", Source: "backup"}},
+	}
+	first := &blockingSearcher{name: "slow", delay: 5 * time.Second}
+	fallback := NewFallbackSearcher(first, second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	results, err := fallback.Search(ctx, "query", 3)
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("expected fallback success, got error: %v", err)
+	}
+	if len(results) != 1 || results[0].Title != "接管结果" {
+		t.Fatalf("unexpected results: %+v", results)
+	}
+	if second.calls != 1 {
+		t.Fatalf("expected backup called once, got %d", second.calls)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("parent context should not be exhausted, err=%v", ctx.Err())
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("fallback took too long: %v", elapsed)
+	}
+	warnings := fallback.Warnings()
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "slow") || !strings.Contains(warnings[0], "检索失败") {
+		t.Errorf("unexpected warnings: %v", warnings)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestWikipediaSearcherMixedQueryFallsBackToEnglish(t *testing.T) {
+	var hosts []string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		hosts = append(hosts, r.URL.Host)
+		body := `{"query":{"search":[]}}`
+		if r.URL.Host == "en.wikipedia.org" {
+			body = `{"query":{"search":[{"title":"Go (programming language)","snippet":"sync.Mutex"}]}}`
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    r,
+		}, nil
+	})}
+
+	s := NewWikipediaSearcher("", client)
+	results, err := s.Search(context.Background(), "Transformer 注意力", 3)
+	if err != nil {
+		t.Fatalf("Search error: %v", err)
+	}
+	if len(hosts) != 2 || hosts[0] != "zh.wikipedia.org" || hosts[1] != "en.wikipedia.org" {
+		t.Fatalf("expected zh then en fallback, got hosts=%v", hosts)
+	}
+	if len(results) != 1 || results[0].Title != "Go (programming language)" {
+		t.Fatalf("unexpected results: %+v", results)
+	}
+	want := "https://en.wikipedia.org/wiki/" + url.PathEscape("Go (programming language)")
+	if results[0].URL != want {
+		t.Errorf("URL = %q, want %q", results[0].URL, want)
+	}
+}
+
 func TestNewSearcherFromConfig(t *testing.T) {
 	cfg := DefaultConfig()
-	if cfg.Provider != "auto" || !cfg.Enabled || cfg.Timeout != 6*time.Second || cfg.MaxResults != 3 {
+	if cfg.Provider != "auto" || !cfg.Enabled || cfg.Timeout != 8*time.Second || cfg.MaxResults != 3 {
 		t.Errorf("unexpected default config: %+v", cfg)
 	}
 	if NewSearcherFromConfig(Config{Enabled: false, Provider: "auto"}, nil) != nil {

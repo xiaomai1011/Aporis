@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 )
 
@@ -141,12 +142,19 @@ type wikipediaResponse struct {
 	} `json:"query"`
 }
 
-func (s *WikipediaSearcher) Search(ctx context.Context, query string, maxResults int) ([]SearchResult, error) {
-	maxResults = clampMaxResults(maxResults)
-	lang := wikipediaLang(query)
+func containsLatinLetter(s string) bool {
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *WikipediaSearcher) searchLang(ctx context.Context, lang, query string, maxResults int) ([]SearchResult, error) {
 	endpoint := s.Endpoint
 	if endpoint == "" {
-		endpoint = wikipediaEndpoint(query)
+		endpoint = "https://" + lang + ".wikipedia.org/w/api.php"
 	}
 	target, err := withQuery(endpoint, url.Values{
 		"action":   {"query"},
@@ -183,6 +191,23 @@ func (s *WikipediaSearcher) Search(ctx context.Context, query string, maxResults
 		})
 		if len(results) >= maxResults {
 			break
+		}
+	}
+	return results, nil
+}
+
+func (s *WikipediaSearcher) Search(ctx context.Context, query string, maxResults int) ([]SearchResult, error) {
+	maxResults = clampMaxResults(maxResults)
+	lang := wikipediaLang(query)
+	results, err := s.searchLang(ctx, lang, query, maxResults)
+	if err != nil {
+		return nil, err
+	}
+	// 中文维基对混合中英文技术词条常返回空结果：仅在未自定义端点且查询含英文字母时，
+	// 自动用英文维基兜底查一次。
+	if len(results) == 0 && s.Endpoint == "" && lang == "zh" && containsLatinLetter(query) {
+		if enResults, enErr := s.searchLang(ctx, "en", query, maxResults); enErr == nil && len(enResults) > 0 {
+			return enResults, nil
 		}
 	}
 	return results, nil
@@ -509,16 +534,50 @@ func (f *FallbackSearcher) Search(ctx context.Context, query string, maxResults 
 	f.warnings = nil
 	f.mu.Unlock()
 
-	var lastErr error
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	searchers := make([]Searcher, 0, len(f.Searchers))
 	for _, s := range f.Searchers {
-		if s == nil {
-			continue
+		if s != nil {
+			searchers = append(searchers, s)
 		}
-		results, err := s.Search(ctx, query, maxResults)
+	}
+
+	var lastErr error
+	for i, s := range searchers {
+		searchCtx := ctx
+		var cancel context.CancelFunc
+		// 为非最后一个检索器分配有界子超时，防止首个源偶发卡顿吃光全部超时预算。
+		if i < len(searchers)-1 {
+			if deadline, ok := ctx.Deadline(); ok {
+				remaining := time.Until(deadline)
+				if remaining > 0 {
+					remainingCount := len(searchers) - i
+					budget := remaining / time.Duration(remainingCount)
+					if budget < 1500*time.Millisecond {
+						budget = 1500 * time.Millisecond
+					}
+					if budget > 4500*time.Millisecond {
+						budget = 4500 * time.Millisecond
+					}
+					if budget > remaining {
+						budget = remaining
+					}
+					if budget > 0 {
+						searchCtx, cancel = context.WithTimeout(ctx, budget)
+					}
+				}
+			}
+		}
+		results, err := s.Search(searchCtx, query, maxResults)
+		if cancel != nil {
+			cancel()
+		}
 		if err != nil {
 			f.addWarning(fmt.Sprintf("%s 检索失败: %v", s.Name(), err))
 			lastErr = err
-			if ctx != nil && ctx.Err() != nil {
+			if ctx.Err() != nil {
 				break
 			}
 			continue

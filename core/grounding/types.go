@@ -47,7 +47,7 @@ func DefaultConfig() Config {
 	return Config{
 		Enabled:    true,
 		Provider:   "auto",
-		Timeout:    6 * time.Second,
+		Timeout:    8 * time.Second,
 		MaxResults: 3,
 	}
 }

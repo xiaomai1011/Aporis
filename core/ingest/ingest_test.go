@@ -14,7 +14,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode"
 
+	"github.com/ledongthuc/pdf"
 	"github.com/xiaomai1011/pedagogy-harness/core/memory"
 )
 
@@ -341,6 +343,160 @@ func TestIngestPDF_RowReconstruction(t *testing.T) {
 	}
 	if res.Chunks[0].PageNo != 1 {
 		t.Fatalf("PageNo = %d, want 1", res.Chunks[0].PageNo)
+	}
+}
+
+func TestIngestPDF_ChromeInvertedYAxisRestoresOrder(t *testing.T) {
+	// 模拟 Chrome 打印 PDF：全局 CTM 翻转 Y 轴，内容流中 Y 递增但视觉上先上后下。
+	content := "1 0 0 -1 0 792 cm " +
+		"BT /F1 12 Tf 72 100 Td (First line) Tj ET " +
+		"BT /F1 12 Tf 72 140 Td (Second line) Tj ET"
+	res, err := IngestBytes("chrome.pdf", buildPDF([]string{content}), Options{})
+	if err != nil {
+		t.Fatalf("IngestBytes chrome PDF: %v", err)
+	}
+	if len(res.Chunks) != 1 {
+		t.Fatalf("chunks = %d, want 1", len(res.Chunks))
+	}
+	text := res.Chunks[0].Content
+	first := strings.Index(text, "First line")
+	second := strings.Index(text, "Second line")
+	if first < 0 || second < 0 {
+		t.Fatalf("missing lines in %q", text)
+	}
+	if first > second {
+		t.Fatalf("倒序 Y 轴页面未恢复正序: %q", text)
+	}
+}
+
+func TestIngestPDF_TJSplitWordsAndWhitespace(t *testing.T) {
+	// 同一 X 坐标的 TJ 拆字与空白片段应无空格拼接还原完整英文词。
+	frags := pdf.TextHorizontal{
+		{S: "Pr", X: 72},
+		{S: "omp", X: 72},
+		{S: "t", X: 72},
+		{S: " ", X: 72},
+		{S: "test", X: 72},
+	}
+	if got := joinRowFragments(frags); got != "Prompt test" {
+		t.Fatalf("joinRowFragments = %q, want %q", got, "Prompt test")
+	}
+
+	pieces := []glyphPiece{
+		glyphToPiece(pdf.Text{S: "Pr", X: 72, Y: 720, FontSize: 12}),
+		glyphToPiece(pdf.Text{S: "omp", X: 72, Y: 720, FontSize: 12}),
+		glyphToPiece(pdf.Text{S: "t", X: 72, Y: 720, FontSize: 12}),
+		glyphToPiece(pdf.Text{S: " ", X: 72, Y: 720, FontSize: 12}),
+		glyphToPiece(pdf.Text{S: "test", X: 72, Y: 720, FontSize: 12}),
+	}
+	if got := piecesToText(mergeZeroWidthPieces(pieces)); got != "Prompt test" {
+		t.Fatalf("mergeZeroWidthPieces text = %q, want %q", got, "Prompt test")
+	}
+
+	content := "BT /F1 12 Tf 72 720 Td [(Pr) 0 (omp) 0 (t) 0 ( ) 0 (test)] TJ ET"
+	res, err := IngestBytes("tj.pdf", buildPDF([]string{content}), Options{})
+	if err != nil {
+		t.Fatalf("IngestBytes TJ PDF: %v", err)
+	}
+	if len(res.Chunks) != 1 {
+		t.Fatalf("chunks = %d, want 1", len(res.Chunks))
+	}
+	text := res.Chunks[0].Content
+	if !strings.Contains(text, "Prompt test") || strings.Contains(text, "Pr omp") {
+		t.Fatalf("TJ 拆词拼接错误: %q", text)
+	}
+}
+
+func TestIngestPDF_TwoColumnOrder(t *testing.T) {
+	left := []string{
+		"Left column line one",
+		"Left column line two",
+		"Left column line three",
+		"Left column line four",
+	}
+	right := []string{
+		"Right column line one",
+		"Right column line two",
+		"Right column line three",
+		"Right column line four",
+	}
+	leftY := []int{720, 700, 680, 660}
+	rightY := []int{710, 690, 670, 650}
+	var b strings.Builder
+	for i := range left {
+		fmt.Fprintf(&b, "BT /F1 12 Tf 72 %d Td (%s) Tj ET ", leftY[i], left[i])
+		fmt.Fprintf(&b, "BT /F1 12 Tf 330 %d Td (%s) Tj ET ", rightY[i], right[i])
+	}
+	res, err := IngestBytes("columns.pdf", buildPDF([]string{b.String()}), Options{})
+	if err != nil {
+		t.Fatalf("IngestBytes columns PDF: %v", err)
+	}
+	if len(res.Chunks) != 1 {
+		t.Fatalf("chunks = %d, want 1", len(res.Chunks))
+	}
+	text := res.Chunks[0].Content
+	lastLeft := -1
+	firstRight := len(text) + 1
+	for _, line := range left {
+		idx := strings.Index(text, line)
+		if idx < 0 {
+			t.Fatalf("missing left line %q in %q", line, text)
+		}
+		if idx > lastLeft {
+			lastLeft = idx
+		}
+	}
+	for _, line := range right {
+		idx := strings.Index(text, line)
+		if idx < 0 {
+			t.Fatalf("missing right line %q in %q", line, text)
+		}
+		if idx < firstRight {
+			firstRight = idx
+		}
+	}
+	if lastLeft > firstRight {
+		t.Fatalf("双栏输出应先左栏后右栏: %q", text)
+	}
+}
+
+func TestIngestPDF_ControlCharsCleanedAndWarned(t *testing.T) {
+	runes := []rune("Readable text ")
+	ctrl := []rune{0x0001, 0x0002, 0x007f, 0x0081, 0x0082, 0x009f}
+	for i := 0; i < 3; i++ {
+		runes = append(runes, ctrl...)
+	}
+	runes = append(runes, []rune(" end")...)
+	var hex strings.Builder
+	for _, r := range runes {
+		fmt.Fprintf(&hex, "%04X", r)
+	}
+	content := fmt.Sprintf("BT /F1 12 Tf 72 720 Td <%s> Tj ET", hex.String())
+	fontObj := "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /UniGB-UCS2-H >>"
+	res, err := IngestBytes("obfuscated.pdf", buildPDFWithFont(fontObj, []string{content}), Options{})
+	if err != nil {
+		t.Fatalf("IngestBytes control PDF: %v", err)
+	}
+	if len(res.Chunks) != 1 {
+		t.Fatalf("chunks = %d, want 1", len(res.Chunks))
+	}
+	text := res.Chunks[0].Content
+	for _, r := range text {
+		if unicode.IsControl(r) {
+			t.Fatalf("提取文本仍含控制字符 %U: %q", r, text)
+		}
+	}
+	if !strings.Contains(text, "Readable text") || !strings.Contains(text, "end") {
+		t.Fatalf("可读文本丢失: %q", text)
+	}
+	foundWarn := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "混淆") {
+			foundWarn = true
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected obfuscation warning, got %v", res.Warnings)
 	}
 }
 
