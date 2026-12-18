@@ -1,0 +1,276 @@
+// pedagogy-harness 桌面端「设置与 agent.md」板块：
+// 模型与 API 配置（多模态优先推荐）、本地数据与外观设置、agent.md 行为规范编辑器。
+package main
+
+import (
+	"strings"
+
+	"github.com/egoist/mygo/ui"
+)
+
+// viewSettings 渲染「设置与 agent.md」板块（只读绑定 AppState，不改后端）。
+func (s *AppState) viewSettings(c *ui.Context) {
+	t := c.Theme()
+
+	ui.Scroll(c).Fill().Padding(20).Children(func() {
+		ui.Column(c).FillWidth().MaxWidth(1040).Gap(18).Children(func() {
+			s.settingsModelSection(c, t)
+			s.settingsLocalSection(c, t)
+			s.settingsAgentSpecSection(c, t)
+		})
+	})
+}
+
+// ---------- 区块 1：模型与 API 配置 ----------
+
+func (s *AppState) settingsModelSection(c *ui.Context, t *ui.Theme) {
+	mode := strings.TrimSpace(s.Cfg.ProviderMode)
+	if mode == "" {
+		mode = defaultProviderMode
+	}
+
+	settingsSectionHeader(c, t,
+		"模型与 API 配置",
+		"离线 Mock 可完整体验；接入真实模型时推荐优先配置多模态强模型。",
+		nil)
+
+	settingsCard(c, t, func() {
+		// 供应商模式切换。
+		ui.Field(c, "模型来源", func() {
+			ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
+				settingsChoiceButton(c, "离线 Mock 演示", "mock", mode, func(v string) {
+					s.settingsSetProviderMode(v)
+				})
+				settingsChoiceButton(c, "OpenAI 兼容 API", "openai", mode, func(v string) {
+					s.settingsSetProviderMode(v)
+				})
+				settingsChoiceButton(c, "本地 Ollama", "ollama", mode, func(v string) {
+					s.settingsSetProviderMode(v)
+				})
+			})
+		}).Description(settingsProviderModeHint(mode))
+
+		// 多模态优先推荐提示条。
+		ui.Box(c).FillWidth().Padding(12).Radius(t.Radius).
+			Background(t.Accent.Alpha(0.10)).Border(1, t.Accent.Alpha(0.35)).Children(func() {
+			ui.Text(c, "推荐优先配置多模态强模型").FontSize(13).Bold().TextColor(t.Accent)
+			ui.Text(c, "建议使用 gemini-2.5-flash / gpt-4o / claude-sonnet-4 / qwen2.5-vl 等多模态模型，"+
+				"以支持截图与图片考点抽取；若配纯文本模型，导入图片时将给出友好提示，不影响文档/代码/PDF 使用。").
+				FontSize(12).TextColor(t.TextMuted)
+		})
+
+		ui.Field(c, "BaseURL", func() {
+			ui.TextInput(c, &s.Cfg.BaseURL).FillWidth().Placeholder(defaultOpenAIBaseURL)
+		})
+
+		ui.Field(c, "模型名称", func() {
+			ui.TextInput(c, &s.Cfg.Model).FillWidth().Placeholder(defaultModel)
+		})
+
+		// 图像多模态支持。
+		vision := strings.TrimSpace(s.Cfg.SupportsVision)
+		if vision == "" {
+			vision = defaultVisionMode
+		}
+		ui.Field(c, "图像多模态支持", func() {
+			ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
+				settingsChoiceButton(c, "自动识别 auto", "auto", vision, func(v string) {
+					s.Cfg.SupportsVision = v
+				})
+				settingsChoiceButton(c, "强制支持 yes", "yes", vision, func(v string) {
+					s.Cfg.SupportsVision = v
+				})
+				settingsChoiceButton(c, "纯文本 no", "no", vision, func(v string) {
+					s.Cfg.SupportsVision = v
+				})
+			})
+		}).Description("auto：由服务端能力声明自动判断；yes：强制按多模态请求；no：按纯文本处理。")
+
+		ui.Divider(c)
+
+		// API Key：只写系统凭据管理器，绝不入库。
+		ui.Field(c, "API Key", func() {
+			ui.TextInput(c, &s.APIKeyInput).Password().FillWidth().
+				Placeholder("sk-...（仅写入本机系统凭据管理器）")
+		})
+
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Wrap().Children(func() {
+			if s.APIKeySaved {
+				ui.Text(c, "已安全存进本机系统凭据管理器，不入库").FontSize(12).TextColor(t.Success).Grow(1)
+			} else {
+				ui.Text(c, "尚未保存 API Key（OpenAI 兼容 API 需要；本地 Ollama 可留空）").
+					FontSize(12).TextColor(t.TextMuted).Grow(1)
+			}
+			if ui.Button(c, "清除密钥").Clicked() {
+				s.ClearAPIKey()
+			}
+		})
+
+		ui.Divider(c)
+
+		// 当前能力预览（按已生效的供应商配置计算）。
+		caps := s.CurrentCapabilities()
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
+			ui.Text(c, "当前多模态支持：").FontSize(13)
+			if caps.Vision {
+				ui.Text(c, "已开启").FontSize(13).Bold().TextColor(t.Success)
+			} else {
+				ui.Text(c, "仅纯文本").FontSize(13).Bold().TextColor(t.Warning)
+			}
+			ui.Text(c, "（按已生效的供应商配置计算，保存设置后刷新）").FontSize(12).TextColor(t.TextMuted)
+		})
+	})
+}
+
+// settingsSetProviderMode 切换供应商模式，并在 BaseURL 仍是另一家默认地址时顺手改成对应默认值。
+func (s *AppState) settingsSetProviderMode(mode string) {
+	s.Cfg.ProviderMode = mode
+	base := strings.TrimSpace(s.Cfg.BaseURL)
+	switch mode {
+	case "ollama":
+		if base == "" || settingsLooksLikeOpenAI(base) {
+			s.Cfg.BaseURL = defaultOllamaBaseURL
+		}
+	case "openai":
+		if base == "" || settingsLooksLikeOllama(base) {
+			s.Cfg.BaseURL = defaultOpenAIBaseURL
+		}
+	}
+}
+
+func settingsLooksLikeOpenAI(base string) bool {
+	b := strings.ToLower(strings.TrimSpace(base))
+	return b == strings.ToLower(defaultOpenAIBaseURL) || strings.Contains(b, "api.openai.com")
+}
+
+func settingsLooksLikeOllama(base string) bool {
+	b := strings.ToLower(strings.TrimSpace(base))
+	return b == strings.ToLower(defaultOllamaBaseURL) ||
+		strings.Contains(b, "127.0.0.1:11434") || strings.Contains(b, "localhost:11434")
+}
+
+func settingsProviderModeHint(mode string) string {
+	switch mode {
+	case "openai":
+		return "OpenAI 兼容 API：可填任何兼容 /v1/chat/completions 的服务地址，需 API Key。"
+	case "ollama":
+		return "本地 Ollama：默认地址 " + defaultOllamaBaseURL + "，通常无需 API Key。"
+	default:
+		return "离线 Mock 演示：无需联网与 API Key，即可跑通导入、出题、护栏与评分全流程。"
+	}
+}
+
+// ---------- 区块 2：本地数据与外观设置 ----------
+
+func (s *AppState) settingsLocalSection(c *ui.Context, t *ui.Theme) {
+	settingsSectionHeader(c, t,
+		"本地数据与外观设置",
+		"学习记录与笔记全部保存在本机，不上传。",
+		nil)
+
+	settingsCard(c, t, func() {
+		ui.Field(c, "盲区与速查笔记目录", func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.TextInput(c, &s.Cfg.NotesDir).FillWidth().Placeholder("可直接指向 Obsidian 仓库目录").Grow(1)
+				if ui.Button(c, "选择目录").Clicked() {
+					s.PickNotesDirDialog()
+				}
+			})
+		}).Description("盲区与速查卡导出为 Markdown 写入该目录；可直接指向 Obsidian 仓库。")
+
+		ui.Column(c).FillWidth().Gap(4).Children(func() {
+			ui.Text(c, "数据库路径（只读）").FontSize(13).Bold()
+			ui.Text(c, settingsOrDash(s.Cfg.DBPath)).FontSize(12).TextColor(t.TextMuted)
+		})
+
+		ui.Divider(c)
+
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+			ui.Column(c).Grow(1).Gap(4).Children(func() {
+				ui.Text(c, "深色黑曜石外观").FontSize(14).Bold()
+				ui.Text(c, "关闭后切换为浅色纸感主题；保存后长期生效。").FontSize(12).TextColor(t.TextMuted)
+			})
+			ui.Switch(c, &s.Cfg.DarkMode).Label("深色黑曜石外观")
+		})
+
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+			ui.Text(c, "保存后会重建模型供应商与 Harness，并立即作用于后续问答。").
+				FontSize(12).TextColor(t.TextMuted).Grow(1)
+			if ui.PrimaryButton(c, "保存并生效设置").Clicked() {
+				s.SaveSettings()
+			}
+		})
+	})
+}
+
+// ---------- 区块 3：agent.md 行为规范编辑器 ----------
+
+func (s *AppState) settingsAgentSpecSection(c *ui.Context, t *ui.Theme) {
+	settingsSectionHeader(c, t,
+		"agent.md 行为规范",
+		"在此编辑 Agent 行为准则（原文第一依据、未核实不输出、防泄答案、客观评估），保存后立即作用于后续问答与抽取。",
+		nil)
+
+	settingsCard(c, t, func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
+			ui.Text(c, "路径：").FontSize(12).TextColor(t.TextMuted)
+			ui.Text(c, settingsOrDash(s.Cfg.AgentSpecPath)).FontSize(12).TextColor(t.TextMuted).Grow(1)
+			if status := strings.TrimSpace(s.AgentSpecStatus); status != "" {
+				ui.Badge(c, status)
+			}
+		})
+
+		ui.TextArea(c, &s.AgentSpecDraft).Height(220).FillWidth()
+
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
+			ui.Text(c, "「重新加载磁盘版本」会丢弃未保存的修改。").FontSize(12).TextColor(t.TextMuted).Grow(1)
+			if ui.Button(c, "重新加载磁盘版本").Clicked() {
+				s.ReloadAgentSpecDraft()
+			}
+			if ui.PrimaryButton(c, "保存规范并生效").Clicked() {
+				s.SaveAgentSpecDraft()
+			}
+		})
+	})
+}
+
+// ---------- 板块内共用的小部件 ----------
+
+// settingsSectionHeader 渲染区块标题（标题 + 说明 + 可选右侧操作）。
+func settingsSectionHeader(c *ui.Context, t *ui.Theme, title, subtitle string, action func()) {
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+		ui.Column(c).Grow(1).Gap(4).Children(func() {
+			ui.Text(c, title).FontSize(16).Bold()
+			if strings.TrimSpace(subtitle) != "" {
+				ui.Text(c, subtitle).FontSize(12).TextColor(t.TextMuted)
+			}
+		})
+		if action != nil {
+			action()
+		}
+	})
+}
+
+// settingsCard 渲染一个表层卡片容器。
+func settingsCard(c *ui.Context, t *ui.Theme, fn func()) {
+	ui.Column(c).FillWidth().Padding(16).Gap(14).Radius(t.Radius).
+		Background(t.Surface).Border(1, t.Border).Children(fn)
+}
+
+// settingsChoiceButton 渲染单选按钮组中的一项；当前项以主按钮高亮且不重复触发。
+func settingsChoiceButton(c *ui.Context, label, value, current string, apply func(value string)) {
+	if strings.TrimSpace(current) == value {
+		ui.PrimaryButton(c, label)
+		return
+	}
+	if ui.Button(c, label).Clicked() {
+		apply(value)
+	}
+}
+
+func settingsOrDash(v string) string {
+	if s := strings.TrimSpace(v); s != "" {
+		return s
+	}
+	return "（未设置，保存时自动使用默认路径）"
+}

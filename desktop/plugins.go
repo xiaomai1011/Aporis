@@ -1,0 +1,290 @@
+// pedagogy-harness 桌面端「插件与自定义」板块：
+// 官方教学风格与已加载规则包、双层护栏实时调控、自定义教学风格规则包表单。
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/egoist/mygo/ui"
+
+	"github.com/xiaomai1011/pedagogy-harness/core/plugin"
+)
+
+// viewPlugins 渲染「插件与自定义」板块（只读绑定 AppState，不改后端）。
+func (s *AppState) viewPlugins(c *ui.Context) {
+	t := c.Theme()
+	active := s.ActiveRulePack()
+
+	ui.Scroll(c).Fill().Padding(20).Children(func() {
+		ui.Column(c).FillWidth().MaxWidth(1040).Gap(16).Children(func() {
+			s.pluginsPacksSection(c, t, active)
+			s.pluginsGuardSection(c, t, active)
+			s.pluginsCustomSection(c, t)
+		})
+	})
+}
+
+// ---------- 区块 1：官方教学风格与已加载规则包 ----------
+
+func (s *AppState) pluginsPacksSection(c *ui.Context, t *ui.Theme, active plugin.RulePack) {
+	builtinCount, customCount := 0, 0
+	for _, pack := range s.AllPacks {
+		if pack.Builtin {
+			builtinCount++
+		} else {
+			customCount++
+		}
+	}
+
+	pluginsSectionHeader(c, t,
+		"官方教学风格与已加载规则包",
+		fmt.Sprintf("共 %d 个规则包：官方 %d 个 · 自定义 %d 个。切换后立即重建 Harness 并作用于后续问答。",
+			len(s.AllPacks), builtinCount, customCount),
+		func() {
+			if ui.Button(c, "导入规则包 (.yaml/.json)").Clicked() {
+				s.ImportRulePackDialog()
+			}
+		})
+
+	if len(s.AllPacks) == 0 {
+		ui.Text(c, "暂无可用规则包，请点击右上角导入。").FontSize(13).TextColor(t.TextMuted)
+		return
+	}
+
+	ui.Column(c).FillWidth().Gap(10).Children(func() {
+		for _, pack := range s.AllPacks {
+			s.pluginsPackCard(c, t, pack, pack.ID == active.ID)
+		}
+	})
+}
+
+// pluginsPackCard 渲染单个规则包卡片；当前启用者以 Accent 边框高亮。
+func (s *AppState) pluginsPackCard(c *ui.Context, t *ui.Theme, pack plugin.RulePack, isActive bool) {
+	card := ui.Column(c).FillWidth().Padding(14).Gap(8).Radius(t.Radius).Background(t.Surface)
+	if isActive {
+		card = card.Border(1.5, t.Accent)
+	} else {
+		card = card.Border(1, t.Border)
+	}
+
+	card.Children(func() {
+		// 标题行：名称 + 官方/自定义徽章 + 护栏档位徽章 + 当前使用中。
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
+			name := strings.TrimSpace(pack.Name)
+			if name == "" {
+				name = "未命名规则包"
+			}
+			ui.Text(c, name).FontSize(15).Bold()
+			if pack.Builtin {
+				ui.Badge(c, "官方")
+			} else {
+				ui.Badge(c, "自定义")
+			}
+			ui.Badge(c, "护栏 · "+pluginsPresetLabel(string(pack.GuardPreset)))
+			if isActive {
+				ui.Badge(c, "当前使用中")
+			}
+		})
+
+		if desc := strings.TrimSpace(pack.Description); desc != "" {
+			ui.Text(c, desc).FontSize(13).TextColor(t.TextMuted)
+		}
+
+		// 风格指令预览。
+		if directives := strings.TrimSpace(pack.StyleDirectives); directives != "" {
+			ui.Box(c).FillWidth().Padding(10).Radius(t.Radius).Background(t.Background).Children(func() {
+				ui.Text(c, directives).FontSize(12).TextColor(t.TextMuted).MaxLines(3)
+			})
+		}
+
+		// 操作栏。
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
+			guardCfg := pack.ToGuardConfig(nil)
+			meta := fmt.Sprintf("作者：%s · 通过阈值 %.2f · 语义复查默认%s",
+				pluginsAuthorLabel(pack), guardCfg.PassThreshold, pluginsOnOff(pack.EnableSemanticCheck))
+			ui.Text(c, meta).FontSize(12).TextColor(t.TextMuted).Grow(1)
+
+			if isActive {
+				ui.Text(c, "当前使用中").FontSize(13).Bold().TextColor(t.Accent)
+			} else if ui.Button(c, "启用此风格").Clicked() {
+				s.SelectRulePack(pack.ID)
+			}
+			if ui.Button(c, "导出分享").Clicked() {
+				s.ExportRulePackDialog(pack)
+			}
+		})
+	})
+}
+
+// ---------- 区块 2：双层护栏实时调控 ----------
+
+func (s *AppState) pluginsGuardSection(c *ui.Context, t *ui.Theme, active plugin.RulePack) {
+	current := strings.TrimSpace(s.Cfg.GuardPresetOverride)
+
+	pluginsSectionHeader(c, t,
+		"双层护栏实时调控",
+		"第一层防泄与 Rubric 档位即时生效；第二层语义复查按需开启。",
+		nil)
+
+	pluginsCard(c, t, func() {
+		// 第一层：防泄与 Rubric 档位覆盖。
+		ui.Column(c).FillWidth().Gap(6).Children(func() {
+			ui.Text(c, "第一层 · 防泄与 Rubric 档位").FontSize(14).Bold()
+			effective := string(active.GuardPreset)
+			if current != "" {
+				effective = current
+			}
+			ui.Textf(c, "当前生效档位：%s（规则包「%s」默认：%s）",
+				pluginsPresetLabel(effective), active.Name, pluginsPresetLabel(string(active.GuardPreset))).
+				FontSize(12).TextColor(t.TextMuted)
+		})
+
+		ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
+			pluginsPresetButton(c, "跟随规则包", "", current, func(preset string) {
+				s.SetGuardPresetOverride(preset)
+			})
+			pluginsPresetButton(c, "严格 strict", string(plugin.PresetStrict), current, func(preset string) {
+				s.SetGuardPresetOverride(preset)
+			})
+			pluginsPresetButton(c, "均衡 balanced", string(plugin.PresetBalanced), current, func(preset string) {
+				s.SetGuardPresetOverride(preset)
+			})
+			pluginsPresetButton(c, "宽松 relaxed", string(plugin.PresetRelaxed), current, func(preset string) {
+				s.SetGuardPresetOverride(preset)
+			})
+		})
+
+		ui.Divider(c)
+
+		// 第二层：语义防剧透复查开关。
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+			ui.Column(c).Grow(1).Gap(4).Children(func() {
+				ui.Text(c, "第二层 · 语义防剧透复查").FontSize(14).Bold()
+				ui.Text(c, "开启后会额外调用一次模型拦截「换大白话讲透答案」的隐蔽剧透；默认关闭以省费提速。").
+					FontSize(12).TextColor(t.TextMuted)
+			})
+			if sw := ui.Switch(c, &s.Cfg.EnableSemanticCheck).Label("第二层语义防剧透复查"); sw.Changed() {
+				s.SetLayer2Semantic(s.Cfg.EnableSemanticCheck)
+			}
+		})
+	})
+}
+
+// ---------- 区块 3：创建自定义教学风格规则包 ----------
+
+func (s *AppState) pluginsCustomSection(c *ui.Context, t *ui.Theme) {
+	pluginsSectionHeader(c, t,
+		"创建自定义教学风格规则包",
+		"用大白话写下你希望导师怎么教；保存后自动加入规则包列表并立即启用。",
+		nil)
+
+	pluginsCard(c, t, func() {
+		ui.Field(c, "规则包名称", func() {
+			ui.TextInput(c, &s.CustomPackName).FillWidth().Placeholder("例如：苏格拉底式追问")
+		})
+
+		ui.Field(c, "一句话简介", func() {
+			ui.TextInput(c, &s.CustomPackDesc).FillWidth().Placeholder("例如：只反问不解释，逼我自己说出依据")
+		})
+
+		current := strings.TrimSpace(s.CustomPackPreset)
+		if current == "" {
+			// 与 SaveCustomRulePack 的默认行为保持一致：留空即均衡档。
+			current = string(plugin.PresetBalanced)
+		}
+		ui.Field(c, "护栏档位", func() {
+			ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
+				pluginsPresetButton(c, "均衡 balanced", string(plugin.PresetBalanced), current, func(preset string) {
+					s.CustomPackPreset = preset
+				})
+				pluginsPresetButton(c, "严格 strict", string(plugin.PresetStrict), current, func(preset string) {
+					s.CustomPackPreset = preset
+				})
+				pluginsPresetButton(c, "宽松 relaxed", string(plugin.PresetRelaxed), current, func(preset string) {
+					s.CustomPackPreset = preset
+				})
+			})
+		}).Description("不选时按「均衡 balanced」保存。")
+
+		ui.Field(c, "教学风格指令", func() {
+			ui.TextArea(c, &s.CustomPackDirectives).Height(140).FillWidth().
+				Placeholder("例如：每次只提出一个具体问题；我答错时不直接纠正，先反问我的依据；只有在我连续两次卡壳后才给最小提示。")
+		}).Description("这段指令会与 agent.md 一起约束导师的出题、提示与追问方式。")
+
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+			ui.Text(c, "保存后可用「导出分享」生成 .yaml/.json 规则包，发给同伴一键导入。").
+				FontSize(12).TextColor(t.TextMuted).Grow(1)
+			if ui.PrimaryButton(c, "保存并启用自定义规则包").Clicked() {
+				s.SaveCustomRulePack()
+			}
+		})
+	})
+}
+
+// ---------- 板块内共用的小部件 ----------
+
+// pluginsSectionHeader 渲染区块标题（标题 + 说明 + 可选右侧操作）。
+func pluginsSectionHeader(c *ui.Context, t *ui.Theme, title, subtitle string, action func()) {
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+		ui.Column(c).Grow(1).Gap(4).Children(func() {
+			ui.Text(c, title).FontSize(16).Bold()
+			if strings.TrimSpace(subtitle) != "" {
+				ui.Text(c, subtitle).FontSize(12).TextColor(t.TextMuted)
+			}
+		})
+		if action != nil {
+			action()
+		}
+	})
+}
+
+// pluginsCard 渲染一个表层卡片容器。
+func pluginsCard(c *ui.Context, t *ui.Theme, fn func()) {
+	ui.Column(c).FillWidth().Padding(16).Gap(14).Radius(t.Radius).
+		Background(t.Surface).Border(1, t.Border).Children(fn)
+}
+
+// pluginsPresetButton 渲染档位按钮组中的一项；当前项以主按钮高亮且不重复触发。
+func pluginsPresetButton(c *ui.Context, label, value, current string, apply func(preset string)) {
+	if strings.TrimSpace(current) == value {
+		ui.PrimaryButton(c, label)
+		return
+	}
+	if ui.Button(c, label).Clicked() {
+		apply(value)
+	}
+}
+
+func pluginsPresetLabel(preset string) string {
+	switch plugin.GuardPreset(strings.TrimSpace(preset)) {
+	case plugin.PresetStrict:
+		return "严格 strict"
+	case plugin.PresetBalanced:
+		return "均衡 balanced"
+	case plugin.PresetRelaxed:
+		return "宽松 relaxed"
+	default:
+		if strings.TrimSpace(preset) == "" {
+			return "未指定"
+		}
+		return strings.TrimSpace(preset)
+	}
+}
+
+func pluginsAuthorLabel(pack plugin.RulePack) string {
+	if author := strings.TrimSpace(pack.Author); author != "" {
+		return author
+	}
+	if pack.Builtin {
+		return "Aporis"
+	}
+	return "用户"
+}
+
+func pluginsOnOff(on bool) string {
+	if on {
+		return "开"
+	}
+	return "关"
+}

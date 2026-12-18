@@ -1,0 +1,2128 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
+	"github.com/egoist/mygo/ui/markdown"
+
+	"github.com/xiaomai1011/pedagogy-harness/core/engine"
+	"github.com/xiaomai1011/pedagogy-harness/core/guardrail"
+	"github.com/xiaomai1011/pedagogy-harness/core/ingest"
+	"github.com/xiaomai1011/pedagogy-harness/core/knowledge"
+	"github.com/xiaomai1011/pedagogy-harness/core/llm"
+	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	"github.com/xiaomai1011/pedagogy-harness/core/pedagogy"
+	"github.com/xiaomai1011/pedagogy-harness/core/plugin"
+)
+
+// 五大板块导航常量。
+const (
+	TabWorkbench = "workbench"
+	TabWeakness  = "weakness"
+	TabQuickRef  = "quickref"
+	TabPlugins   = "plugins"
+	TabSettings  = "settings"
+)
+
+const sampleMaterialMarkdown = `# 计算机网络基础
+
+本资料梳理计算机网络中连接建立、安全传输与域名解析三个核心主题，帮助理解协议之间的协作关系。
+
+## TCP 三次握手
+
+TCP 建立连接需要三次握手：客户端先发送 SYN 报文，服务端回复 SYN+ACK 报文，客户端再发送 ACK 报文。三次握手用于确认双方收发能力正常，并同步初始序列号，避免历史连接请求造成混乱。
+
+## HTTP 与 HTTPS
+
+HTTP 以明文传输数据，默认使用 80 端口；HTTPS 在 HTTP 与 TCP 之间加入 TLS 加密层，通过数字证书校验服务端身份并保护传输内容，默认使用 443 端口。
+
+## DNS 解析过程
+
+DNS 将域名解析为 IP 地址：浏览器先检查本地缓存，再向递归解析器发起查询，解析器依次询问根域名服务器、顶级域名服务器与权威域名服务器，最后返回解析结果并缓存。
+`
+
+// ChatMessage 是工作台对话区的一条消息。
+type ChatMessage struct {
+	Role      string
+	Title     string
+	Body      string
+	Badge     string
+	Timestamp string
+	MD        markdown.Options
+}
+
+// StateOptions 允许单测注入配置目录、凭据存储与窗口。
+type StateOptions struct {
+	ConfigDir string
+	Secrets   SecretStore
+	Window    *mygo.Window
+}
+
+// AppState 是桌面端单线程 UI 状态与控制器。
+// 所有导出字段仅允许在主线程读写；后台 goroutine 通过 postUI 入队更新。
+type AppState struct {
+	// 导航与状态
+	ActiveTab    string
+	Busy         bool
+	BusyLabel    string
+	StatusBanner string
+	ErrorBanner  string
+	ShowTrace    bool
+
+	// 设置表单
+	Cfg             AppConfig
+	APIKeyInput     string
+	APIKeySaved     bool
+	AgentSpecDraft  string
+	AgentSpecStatus string
+
+	// 自定义规则包表单
+	CustomPackName       string
+	CustomPackDesc       string
+	CustomPackPreset     string
+	CustomPackDirectives string
+
+	// 工作台状态
+	Sources          []memory.Source
+	SelectedSourceID string
+	Chunks           []memory.Chunk
+	SourceEditor     *editor.State
+	SourceImage      ui.ImageSource
+	SourceImageInfo  string
+	KnowledgePoints  []memory.KnowledgePoint
+	SelectedKPID     string
+	ActiveSession    *memory.Session
+	CurrentHintLevel int
+	Messages         []ChatMessage
+	StreamingText    string
+	StreamingMD      markdown.Options
+	AnswerInput      string
+	FreeAskExcerpt   string
+	FreeAskQuestion  string
+	ShowAddKP        bool
+	NewKPTitle       string
+	NewKPSummary     string
+	NewKPLocator     string
+	ShowManualModal  bool
+	ManualReason     string
+	Traces           []engine.Trace
+
+	// 盲区中心状态
+	WeaknessSubjects       []string
+	SelectedWeakSubject    string
+	ShowResolvedWeaknesses bool
+	Weaknesses             []memory.Weakness
+
+	// 速查中心状态
+	QuickRefQuery   string
+	QuickRefSubject string
+	QuickRefCards   []memory.QuickRefCard
+	SelectedCardID  string
+
+	// 插件状态
+	AllPacks []plugin.RulePack
+
+	// 内部字段
+	configDir        string
+	secrets          SecretStore
+	window           *mygo.Window
+	invalidateMu     sync.RWMutex
+	invalidate       func()
+	pendingMu        sync.Mutex
+	pending          []func()
+	wg               sync.WaitGroup
+	harness          *engine.Harness
+	provider         llm.Provider
+	ctx              context.Context
+	cancel           context.CancelFunc
+	activeOps        int
+	chunkLines       map[string]int
+	sourceImages     map[string][]byte
+	sourceImageInfos map[string]string
+}
+
+// NewAppState 加载配置、凭据与 Harness，并初始化 UI 状态。
+func NewAppState(opts StateOptions) (*AppState, error) {
+	configDir := resolveConfigDir(opts.ConfigDir)
+	cfg, err := LoadAppConfig(configDir)
+	if err != nil {
+		return nil, err
+	}
+	secrets := opts.Secrets
+	if secrets == nil {
+		secrets = mygoSecretStore{}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	st := &AppState{
+		ActiveTab:        TabWorkbench,
+		Cfg:              cfg,
+		configDir:        configDir,
+		secrets:          secrets,
+		window:           opts.Window,
+		ctx:              ctx,
+		cancel:           cancel,
+		SourceEditor:     &editor.State{Buffer: editor.NewBuffer(""), ReadOnly: true, SoftWrap: true},
+		chunkLines:       map[string]int{},
+		sourceImages:     map[string][]byte{},
+		sourceImageInfos: map[string]string{},
+	}
+	if key, err := secrets.Get(apiKeySecretKey); err != nil {
+		st.ErrorBanner = "读取系统凭据失败：" + err.Error()
+	} else if strings.TrimSpace(key) != "" {
+		st.APIKeySaved = true
+	}
+	if spec, err := engine.LoadAgentSpec(cfg.AgentSpecPath); err == nil {
+		st.AgentSpecDraft = spec
+		st.AgentSpecStatus = fmt.Sprintf("已加载（%d 字）", utf8.RuneCountInString(spec))
+	} else {
+		st.AgentSpecStatus = "未加载：" + err.Error()
+	}
+	st.reloadAllPacks()
+	if err := st.ReloadHarness(); err != nil {
+		cancel()
+		return nil, err
+	}
+	st.RefreshAll()
+	return st, nil
+}
+
+// Close 取消后台任务并关闭 Harness 持有的数据库连接。
+func (s *AppState) Close() error {
+	if s == nil {
+		return nil
+	}
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.wg.Wait()
+	if s.harness != nil {
+		err := s.harness.Close()
+		s.harness = nil
+		return err
+	}
+	return nil
+}
+
+// SetInvalidate 注册界面重绘回调（如 ui.Context.Invalidate）。
+func (s *AppState) SetInvalidate(fn func()) {
+	s.invalidateMu.Lock()
+	s.invalidate = fn
+	s.invalidateMu.Unlock()
+}
+
+func (s *AppState) notifyUI() {
+	s.invalidateMu.RLock()
+	fn := s.invalidate
+	s.invalidateMu.RUnlock()
+	if fn != nil {
+		fn()
+		return
+	}
+	if s.window != nil {
+		s.window.Invalidate()
+	}
+}
+
+func (s *AppState) postUI(fn func()) {
+	if fn == nil {
+		return
+	}
+	s.pendingMu.Lock()
+	s.pending = append(s.pending, fn)
+	s.pendingMu.Unlock()
+	s.notifyUI()
+}
+
+// DrainPending 在主线程消费全部排队中的 UI 更新。
+func (s *AppState) DrainPending() {
+	for {
+		s.pendingMu.Lock()
+		if len(s.pending) == 0 {
+			s.pendingMu.Unlock()
+			return
+		}
+		queue := s.pending
+		s.pending = nil
+		s.pendingMu.Unlock()
+		for _, fn := range queue {
+			fn()
+		}
+	}
+}
+
+// WaitIdle 等待所有后台任务结束，并在调用线程消费排队中的 UI 更新（供单测确定性等待）。
+func (s *AppState) WaitIdle() {
+	s.wg.Wait()
+	s.DrainPending()
+}
+
+func (s *AppState) beginOp(label string) {
+	s.ErrorBanner = ""
+	s.activeOps++
+	s.Busy = true
+	s.BusyLabel = label
+}
+
+func (s *AppState) endOp() {
+	if s.activeOps > 0 {
+		s.activeOps--
+	}
+	if s.activeOps == 0 {
+		s.Busy = false
+		s.BusyLabel = ""
+	}
+}
+
+func (s *AppState) launchOp(label string, worker func(h *engine.Harness, ctx context.Context)) {
+	if s.harness == nil {
+		s.ErrorBanner = "Harness 尚未初始化"
+		return
+	}
+	s.beginOp(label)
+	h := s.harness
+	ctx := s.ctx
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		worker(h, ctx)
+	}()
+}
+
+func (s *AppState) postFinish(fn func()) {
+	s.postUI(func() {
+		s.endOp()
+		if fn != nil {
+			fn()
+		}
+	})
+}
+
+func (s *AppState) postFail(prefix string, err error) {
+	msg := prefix
+	if err != nil {
+		if msg != "" {
+			msg += "："
+		}
+		msg += err.Error()
+	}
+	s.postFinish(func() {
+		s.ErrorBanner = msg
+		s.Messages = append(s.Messages, s.newMessage("error", "操作失败", msg, "错误"))
+	})
+}
+
+func (s *AppState) newMessage(role, title, body, badge string) ChatMessage {
+	return ChatMessage{
+		Role:      role,
+		Title:     title,
+		Body:      body,
+		Badge:     badge,
+		Timestamp: time.Now().Format("2006-01-02 15:04:05"),
+	}
+}
+
+// ---------- 配置、供应商与 Harness ----------
+
+func (s *AppState) buildProvider() (llm.Provider, error) {
+	mode := strings.TrimSpace(s.Cfg.ProviderMode)
+	switch mode {
+	case "", "mock":
+		return newInteractiveMockProvider(), nil
+	case "openai", "ollama":
+		key, err := s.secrets.Get(apiKeySecretKey)
+		if err != nil {
+			return nil, err
+		}
+		kind := llm.ProviderOpenAI
+		if mode == "ollama" {
+			kind = llm.ProviderOllama
+		}
+		var vision *bool
+		switch strings.TrimSpace(s.Cfg.SupportsVision) {
+		case "yes":
+			v := true
+			vision = &v
+		case "no":
+			v := false
+			vision = &v
+		}
+		return llm.NewOpenAIClient(llm.Config{
+			Provider:       kind,
+			BaseURL:        s.Cfg.BaseURL,
+			APIKey:         key,
+			Model:          s.Cfg.Model,
+			SupportsVision: vision,
+		})
+	default:
+		return nil, fmt.Errorf("不支持的模型供应商模式: %q", mode)
+	}
+}
+
+func (s *AppState) buildHarnessConfig(provider llm.Provider) engine.Config {
+	pack := s.ActiveRulePack()
+	if validPresetOverride(s.Cfg.GuardPresetOverride) && s.Cfg.GuardPresetOverride != "" {
+		pack.GuardPreset = plugin.GuardPreset(s.Cfg.GuardPresetOverride)
+		pack.PassThreshold = 0
+	}
+	enableSemantic := s.Cfg.EnableSemanticCheck
+	guardCfg := pack.ToGuardConfig(&enableSemantic)
+	spec, _ := engine.LoadAgentSpec(s.Cfg.AgentSpecPath)
+	return engine.Config{
+		DBPath:          s.Cfg.DBPath,
+		Provider:        provider,
+		AgentSpec:       spec,
+		StyleDirectives: pack.StyleDirectives,
+		NotesDir:        s.Cfg.NotesDir,
+		GuardConfig:     &guardCfg,
+		PassThreshold:   guardCfg.PassThreshold,
+	}
+}
+
+// ReloadHarness 按当前配置重建 Provider 与 Harness（保留本地数据库内容）。
+func (s *AppState) ReloadHarness() error {
+	provider, err := s.buildProvider()
+	if err != nil {
+		s.ErrorBanner = "初始化模型供应商失败：" + err.Error()
+		return err
+	}
+	newHarness, err := engine.NewHarness(s.buildHarnessConfig(provider))
+	if err != nil {
+		s.ErrorBanner = "初始化 Harness 失败：" + err.Error()
+		return err
+	}
+	old := s.harness
+	s.harness = newHarness
+	s.provider = provider
+	if old != nil {
+		_ = old.Close()
+	}
+	if spec, err := engine.LoadAgentSpec(s.Cfg.AgentSpecPath); err == nil {
+		s.AgentSpecStatus = fmt.Sprintf("已加载（%d 字）", utf8.RuneCountInString(spec))
+	} else {
+		s.AgentSpecStatus = "未加载：" + err.Error()
+	}
+	return nil
+}
+
+func (s *AppState) reloadAllPacks() {
+	packs := plugin.BuiltinRulePacks()
+	packs = append(packs, s.Cfg.CustomPacks...)
+	s.AllPacks = packs
+}
+
+// ActiveRulePack 返回当前生效的规则包。
+func (s *AppState) ActiveRulePack() plugin.RulePack {
+	for _, p := range s.AllPacks {
+		if p.ID == s.Cfg.ActivePackID {
+			return p
+		}
+	}
+	if p, ok := plugin.FindBuiltinPack(s.Cfg.ActivePackID); ok {
+		return p
+	}
+	if p, ok := plugin.FindBuiltinPack(defaultPackID); ok {
+		return p
+	}
+	packs := plugin.BuiltinRulePacks()
+	if len(packs) > 0 {
+		return packs[0]
+	}
+	return plugin.RulePack{ID: defaultPackID, Name: "默认规则包"}
+}
+
+func (s *AppState) saveConfig() bool {
+	if err := SaveAppConfig(s.configDir, s.Cfg); err != nil {
+		s.ErrorBanner = "保存配置失败：" + err.Error()
+		return false
+	}
+	return true
+}
+
+// ---------- 主线程数据刷新辅助 ----------
+
+func findSource(sources []memory.Source, id string) (memory.Source, bool) {
+	for _, src := range sources {
+		if src.ID == id {
+			return src, true
+		}
+	}
+	return memory.Source{}, false
+}
+
+func findKP(kps []memory.KnowledgePoint, id string) (memory.KnowledgePoint, bool) {
+	if id == "" {
+		return memory.KnowledgePoint{}, false
+	}
+	for _, kp := range kps {
+		if kp.ID == id {
+			return kp, true
+		}
+	}
+	return memory.KnowledgePoint{}, false
+}
+
+func firstEnabledKP(kps []memory.KnowledgePoint) (memory.KnowledgePoint, bool) {
+	for _, kp := range kps {
+		if kp.Enabled {
+			return kp, true
+		}
+	}
+	return memory.KnowledgePoint{}, false
+}
+
+func (s *AppState) scrollToChunk(chunkID string) {
+	if s.SourceEditor == nil || chunkID == "" {
+		return
+	}
+	if line, ok := s.chunkLines[chunkID]; ok {
+		s.SourceEditor.ScrollTo(line)
+	}
+}
+
+func (s *AppState) rebuildSourceEditor(src memory.Source, chunks []memory.Chunk, imageData []byte) {
+	if s.SourceEditor == nil {
+		s.SourceEditor = &editor.State{}
+	}
+	s.SourceEditor.ReadOnly = true
+	s.SourceEditor.SoftWrap = true
+	s.chunkLines = map[string]int{}
+
+	if src.SourceType == ingest.TypeImage {
+		s.SourceImage = nil
+		info := s.sourceImageInfos[src.ID]
+		if info == "" {
+			info = imageInfoFromSource(src)
+		}
+		if len(imageData) == 0 {
+			imageData = s.sourceImages[src.ID]
+		}
+		if len(imageData) > 0 {
+			if img, err := ui.DecodeImage(imageData); err == nil {
+				s.SourceImage = img
+				if s.sourceImageInfos[src.ID] == "" {
+					info = fmt.Sprintf("图片素材（%d KB）", max(1, (len(imageData)+1023)/1024))
+				}
+			} else if info == "" {
+				info = "图片素材（无法解码预览）"
+			}
+		}
+		if info == "" {
+			info = "图片素材"
+		}
+		s.SourceImageInfo = info
+		buf := editor.NewBuffer("该资料为图片素材，暂无文本切片。")
+		buf.SetLanguage(nil)
+		s.SourceEditor.Buffer = buf
+		return
+	}
+
+	s.SourceImage = nil
+	s.SourceImageInfo = ""
+	lines := make([]string, 0)
+	for i, ch := range chunks {
+		if i > 0 {
+			lines = append(lines, "")
+		}
+		s.chunkLines[ch.ID] = len(lines)
+		content := strings.ReplaceAll(ch.Content, "\r\n", "\n")
+		content = strings.ReplaceAll(content, "\r", "\n")
+		lines = append(lines, strings.Split(content, "\n")...)
+	}
+	text := strings.Join(lines, "\n")
+	buf := editor.NewBuffer(text)
+	if lang := editor.LanguageFor(editorFilenameForSource(src)); lang != nil {
+		buf.SetLanguage(lang)
+	}
+	s.SourceEditor.Buffer = buf
+}
+
+func editorFilenameForSource(src memory.Source) string {
+	if p := strings.TrimSpace(src.OriginPath); p != "" {
+		return p
+	}
+	title := strings.TrimSpace(src.Title)
+	if title == "" {
+		title = "document"
+	}
+	if filepath.Ext(title) != "" {
+		return title
+	}
+	switch src.SourceType {
+	case ingest.TypeMarkdown:
+		return title + ".md"
+	case ingest.TypeText:
+		return title + ".txt"
+	case ingest.TypeCode:
+		var meta struct {
+			Language string `json:"language"`
+		}
+		_ = json.Unmarshal([]byte(src.MetadataJSON), &meta)
+		return title + codeExtension(meta.Language)
+	case ingest.TypePDF:
+		return title + ".pdf"
+	case ingest.TypeImage:
+		return title + ".png"
+	default:
+		return title + ".txt"
+	}
+}
+
+func codeExtension(language string) string {
+	switch strings.ToLower(strings.TrimSpace(language)) {
+	case "go":
+		return ".go"
+	case "python":
+		return ".py"
+	case "rust":
+		return ".rs"
+	case "typescript":
+		return ".ts"
+	case "javascript":
+		return ".js"
+	case "java":
+		return ".java"
+	case "c":
+		return ".c"
+	case "cpp":
+		return ".cpp"
+	case "csharp":
+		return ".cs"
+	case "ruby":
+		return ".rb"
+	case "php":
+		return ".php"
+	case "shell":
+		return ".sh"
+	case "powershell":
+		return ".ps1"
+	case "sql":
+		return ".sql"
+	case "yaml":
+		return ".yml"
+	case "json":
+		return ".json"
+	case "toml":
+		return ".toml"
+	case "html":
+		return ".html"
+	case "css":
+		return ".css"
+	default:
+		return ".txt"
+	}
+}
+
+func imageInfoFromSource(src memory.Source) string {
+	var meta struct {
+		MIME      string `json:"mime"`
+		Width     int    `json:"width"`
+		Height    int    `json:"height"`
+		SizeBytes int    `json:"size_bytes"`
+	}
+	if json.Unmarshal([]byte(src.MetadataJSON), &meta) == nil {
+		if meta.MIME != "" || meta.Width > 0 || meta.Height > 0 {
+			size := meta.SizeBytes
+			kb := 0
+			if size > 0 {
+				kb = max(1, (size+1023)/1024)
+			}
+			return fmt.Sprintf("图片素材：%s · %dx%d · %d KB", meta.MIME, meta.Width, meta.Height, kb)
+		}
+	}
+	return "图片素材"
+}
+
+func formatImageAssetInfo(asset *ingest.ImageAsset) string {
+	if asset == nil {
+		return ""
+	}
+	kb := max(1, (asset.SizeBytes+1023)/1024)
+	return fmt.Sprintf("图片素材：%s · %dx%d · %d KB", asset.MIME, asset.Width, asset.Height, kb)
+}
+
+func (s *AppState) loadSourceIntoState(src memory.Source, resetHint bool) {
+	if s.harness == nil {
+		return
+	}
+	chunks, err := s.harness.ListChunks(src.ID)
+	if err != nil {
+		s.ErrorBanner = "读取资料切片失败：" + err.Error()
+		return
+	}
+	kps, err := s.harness.ListKnowledgePoints(memory.KPFilter{SourceID: src.ID})
+	if err != nil {
+		s.ErrorBanner = "读取知识点失败：" + err.Error()
+		return
+	}
+	s.SelectedSourceID = src.ID
+	s.Chunks = chunks
+	s.KnowledgePoints = kps
+
+	imageData := s.sourceImages[src.ID]
+	if src.SourceType == ingest.TypeImage && len(imageData) == 0 && strings.TrimSpace(src.OriginPath) != "" {
+		if data, err := os.ReadFile(src.OriginPath); err == nil {
+			imageData = data
+			if s.sourceImages == nil {
+				s.sourceImages = map[string][]byte{}
+			}
+			s.sourceImages[src.ID] = data
+		}
+	}
+	s.rebuildSourceEditor(src, chunks, imageData)
+
+	kp, ok := findKP(kps, s.SelectedKPID)
+	if !ok {
+		kp, ok = firstEnabledKP(kps)
+		if !ok && len(kps) > 0 {
+			kp, ok = kps[0], true
+		}
+		if ok {
+			s.SelectedKPID = kp.ID
+		} else {
+			s.SelectedKPID = ""
+		}
+		if resetHint {
+			s.CurrentHintLevel = 0
+		}
+	} else if resetHint {
+		s.CurrentHintLevel = 0
+	}
+	if ok {
+		s.scrollToChunk(kp.ChunkID)
+	}
+}
+
+func (s *AppState) reloadKPsForSourceInternal(sourceID string) {
+	if s.harness == nil || strings.TrimSpace(sourceID) == "" {
+		return
+	}
+	kps, err := s.harness.ListKnowledgePoints(memory.KPFilter{SourceID: sourceID})
+	if err != nil {
+		s.ErrorBanner = "读取知识点失败：" + err.Error()
+		return
+	}
+	s.KnowledgePoints = kps
+	if s.SelectedKPID != "" {
+		if _, ok := findKP(kps, s.SelectedKPID); !ok {
+			s.SelectedKPID = ""
+		}
+	}
+	if s.SelectedKPID == "" {
+		if kp, ok := firstEnabledKP(kps); ok {
+			s.SelectedKPID = kp.ID
+		} else if len(kps) > 0 {
+			s.SelectedKPID = kps[0].ID
+		}
+	}
+}
+
+func (s *AppState) refreshWeaknessesInternal() {
+	if s.harness == nil {
+		return
+	}
+	subjects, err := s.harness.ListWeaknessSubjects()
+	if err != nil {
+		s.ErrorBanner = "读取盲区学科失败：" + err.Error()
+		return
+	}
+	s.WeaknessSubjects = subjects
+	filter := memory.WeaknessFilter{Subject: s.SelectedWeakSubject}
+	if !s.ShowResolvedWeaknesses {
+		filter.Status = memory.WeaknessActive
+	}
+	weaknesses, err := s.harness.ListWeaknesses(filter)
+	if err != nil {
+		s.ErrorBanner = "读取盲区列表失败：" + err.Error()
+		return
+	}
+	s.Weaknesses = weaknesses
+}
+
+func (s *AppState) searchQuickRefInternal() {
+	if s.harness == nil {
+		return
+	}
+	cards, err := s.harness.SearchQuickRef(s.QuickRefQuery, s.QuickRefSubject, "", 50)
+	if err != nil {
+		s.ErrorBanner = "检索速查卡失败：" + err.Error()
+		return
+	}
+	s.QuickRefCards = cards
+	if s.SelectedCardID != "" {
+		found := false
+		for _, c := range cards {
+			if c.ID == s.SelectedCardID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			s.SelectedCardID = ""
+		}
+	}
+	if s.SelectedCardID == "" && len(cards) > 0 {
+		s.SelectedCardID = cards[0].ID
+	}
+}
+
+func (s *AppState) refreshTracesInternal() {
+	if s.harness == nil {
+		return
+	}
+	s.Traces = s.harness.RecentTraces(50)
+}
+
+// RefreshAll 重新加载资料、知识点、盲区、速查卡、规则包与透视记录。
+func (s *AppState) RefreshAll() {
+	s.reloadAllPacks()
+	if s.harness == nil {
+		return
+	}
+	if sources, err := s.harness.ListSources(""); err == nil {
+		s.Sources = sources
+	} else {
+		s.ErrorBanner = "读取资料列表失败：" + err.Error()
+	}
+	if s.SelectedSourceID != "" {
+		if src, ok := findSource(s.Sources, s.SelectedSourceID); ok {
+			s.loadSourceIntoState(src, false)
+		} else {
+			s.SelectedSourceID = ""
+		}
+	}
+	if s.SelectedSourceID == "" && len(s.Sources) > 0 {
+		s.selectSourceInternal(s.Sources[0].ID, true)
+	}
+	s.refreshWeaknessesInternal()
+	s.searchQuickRefInternal()
+	s.refreshTracesInternal()
+}
+
+func (s *AppState) selectSourceInternal(sourceID string, resetHint bool) {
+	if s.harness == nil {
+		return
+	}
+	src, ok := findSource(s.Sources, sourceID)
+	if !ok {
+		if sources, err := s.harness.ListSources(""); err == nil {
+			s.Sources = sources
+			src, ok = findSource(sources, sourceID)
+		}
+	}
+	if !ok {
+		if got, err := s.harness.Store().GetSource(sourceID); err == nil {
+			src, ok = got, true
+		}
+	}
+	if !ok {
+		s.ErrorBanner = "未找到资料：" + sourceID
+		return
+	}
+	s.loadSourceIntoState(src, resetHint)
+	if s.ActiveSession == nil || s.ActiveSession.SourceID != sourceID ||
+		s.ActiveSession.Mode != memory.SessionStudy || s.ActiveSession.Status != memory.SessionActive {
+		if sess, err := s.harness.StartStudySession(sourceID, ""); err == nil {
+			sc := sess
+			s.ActiveSession = &sc
+		} else {
+			s.ErrorBanner = "创建学习会话失败：" + err.Error()
+		}
+	}
+	s.StreamingText = ""
+	s.AnswerInput = ""
+	s.StatusBanner = "已切换资料：" + src.Title
+}
+
+// ---------- 工作台 ----------
+
+func (s *AppState) finishImportInWorker(h *engine.Harness, outcome engine.ImportOutcome, imageData []byte) {
+	source := outcome.Ingest.Source
+	if outcome.Extraction != nil {
+		source = outcome.Extraction.Source
+	}
+	sourceID := source.ID
+	sources, _ := h.ListSources("")
+	if src, ok := findSource(sources, sourceID); ok {
+		source = src
+	}
+	chunks, _ := h.ListChunks(sourceID)
+	kps, _ := h.ListKnowledgePoints(memory.KPFilter{SourceID: sourceID})
+	sess, sessErr := h.StartStudySession(sourceID, "")
+	cardCount := 0
+	if outcome.Extraction != nil {
+		cardCount = len(outcome.Extraction.QuickRefCards)
+	}
+	info := ""
+	if outcome.Ingest != nil && outcome.Ingest.Image != nil {
+		if len(imageData) == 0 {
+			imageData = outcome.Ingest.Image.Data
+		}
+		info = formatImageAssetInfo(outcome.Ingest.Image)
+	}
+	traces := h.RecentTraces(50)
+
+	s.postFinish(func() {
+		s.Sources = sources
+		s.SelectedSourceID = sourceID
+		s.Chunks = chunks
+		s.KnowledgePoints = kps
+		s.ActiveSession = nil
+		if sessErr == nil {
+			sc := sess
+			s.ActiveSession = &sc
+		} else {
+			s.ErrorBanner = "创建学习会话失败：" + sessErr.Error()
+		}
+		s.CurrentHintLevel = 0
+		s.AnswerInput = ""
+		s.StreamingText = ""
+		s.FreeAskExcerpt = ""
+		s.FreeAskQuestion = ""
+		if len(imageData) > 0 {
+			if s.sourceImages == nil {
+				s.sourceImages = map[string][]byte{}
+			}
+			s.sourceImages[sourceID] = append([]byte(nil), imageData...)
+		}
+		if info != "" {
+			if s.sourceImageInfos == nil {
+				s.sourceImageInfos = map[string]string{}
+			}
+			s.sourceImageInfos[sourceID] = info
+		}
+		s.rebuildSourceEditor(source, chunks, imageData)
+		if kp, ok := firstEnabledKP(kps); ok {
+			s.SelectedKPID = kp.ID
+			s.scrollToChunk(kp.ChunkID)
+		} else if len(kps) > 0 {
+			s.SelectedKPID = kps[0].ID
+			s.scrollToChunk(kps[0].ChunkID)
+		} else {
+			s.SelectedKPID = ""
+		}
+		s.Messages = append(s.Messages, s.newMessage("system", "资料已导入",
+			fmt.Sprintf("已导入《%s》：抽取 %d 个考点、%d 张速查卡。", source.Title, len(kps), cardCount), "导入"))
+		s.Traces = traces
+		s.searchQuickRefInternal()
+		s.StatusBanner = fmt.Sprintf("已导入《%s》，共 %d 个考点。", source.Title, len(kps))
+	})
+}
+
+// ImportFileAsync 后台导入本地文件并抽取考点、Rubric 与速查卡。
+func (s *AppState) ImportFileAsync(path string) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		s.ErrorBanner = "文件路径不能为空"
+		return
+	}
+	s.launchOp("正在导入资料…", func(h *engine.Harness, ctx context.Context) {
+		outcome, err := h.ImportFile(ctx, path, ingest.Options{}, knowledge.ExtractOptions{})
+		if err != nil {
+			s.postFail("导入资料失败", err)
+			return
+		}
+		s.finishImportInWorker(h, outcome, nil)
+	})
+}
+
+func (s *AppState) importBytesAsync(name string, data []byte, label string) {
+	s.launchOp(label, func(h *engine.Harness, ctx context.Context) {
+		outcome, err := h.ImportBytes(ctx, name, data, ingest.Options{}, knowledge.ExtractOptions{})
+		if err != nil {
+			s.postFail("导入资料失败", err)
+			return
+		}
+		s.finishImportInWorker(h, outcome, nil)
+	})
+}
+
+func openDialogSafe(opts mygo.OpenDialogOptions) (paths []string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("文件对话框不可用：%v", r)
+		}
+	}()
+	return mygo.Dialog.Open(opts)
+}
+
+func saveDialogSafe(opts mygo.SaveDialogOptions) (path string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("保存对话框不可用：%v", r)
+		}
+	}()
+	return mygo.Dialog.Save(opts)
+}
+
+func readClipboardImageSafe() (data []byte) {
+	defer func() {
+		if recover() != nil {
+			data = nil
+		}
+	}()
+	return mygo.Clipboard.ReadImage()
+}
+
+// OpenImportFileDialog 弹出系统文件选择框并导入所选资料。
+func (s *AppState) OpenImportFileDialog() {
+	paths, err := openDialogSafe(mygo.OpenDialogOptions{
+		Parent: s.window,
+		Title:  "选择学习资料",
+		Filters: []mygo.FileFilter{{
+			Name: "支持的学习资料",
+			Extensions: []string{
+				"md", "markdown", "txt", "pdf", "png", "jpg", "jpeg", "webp", "gif",
+				"go", "py", "js", "ts", "json", "yaml", "yml",
+			},
+		}},
+	})
+	if err != nil {
+		s.ErrorBanner = "打开文件选择框失败：" + err.Error()
+		return
+	}
+	if len(paths) == 0 {
+		return
+	}
+	s.ImportFileAsync(paths[0])
+}
+
+// PasteClipboardImageAsync 读取剪贴板图片并按多模态流程导入。
+func (s *AppState) PasteClipboardImageAsync() {
+	if s.harness == nil {
+		s.ErrorBanner = "Harness 尚未初始化"
+		return
+	}
+	if !s.CurrentCapabilities().Vision {
+		s.ErrorBanner = llm.ErrVisionNotSupported.Error()
+		return
+	}
+	s.launchOp("正在读取剪贴板图片…", func(h *engine.Harness, ctx context.Context) {
+		data := readClipboardImageSafe()
+		if len(data) == 0 {
+			s.postFinish(func() {
+				s.ErrorBanner = "剪贴板中没有可用的图片。请先截图或复制图片后再试。"
+				s.Messages = append(s.Messages, s.newMessage("error", "剪贴板无图片", s.ErrorBanner, "提示"))
+			})
+			return
+		}
+		outcome, err := h.ImportImage(ctx, "剪贴板截图.png", data, ingest.Options{}, knowledge.ExtractOptions{})
+		if err != nil {
+			s.postFail("导入剪贴板图片失败", err)
+			return
+		}
+		s.finishImportInWorker(h, outcome, data)
+	})
+}
+
+// LoadSampleMaterialAsync 一键导入内置中文样例资料。
+func (s *AppState) LoadSampleMaterialAsync() {
+	s.importBytesAsync("示例-计算机网络.md", []byte(sampleMaterialMarkdown), "正在载入示例资料…")
+}
+
+// SelectSource 选中资料并重建只读原文编辑器与图片元信息。
+func (s *AppState) SelectSource(sourceID string) {
+	sourceID = strings.TrimSpace(sourceID)
+	if sourceID == "" {
+		s.ErrorBanner = "资料 ID 不能为空"
+		return
+	}
+	if s.harness == nil {
+		s.ErrorBanner = "Harness 尚未初始化"
+		return
+	}
+	s.ErrorBanner = ""
+	s.selectSourceInternal(sourceID, true)
+}
+
+// SelectKP 选中考点、清零提示等级并滚动到对应原文切片。
+func (s *AppState) SelectKP(kpID string) {
+	kpID = strings.TrimSpace(kpID)
+	if kpID == "" {
+		s.ErrorBanner = "知识点 ID 不能为空"
+		return
+	}
+	kp, ok := findKP(s.KnowledgePoints, kpID)
+	if !ok && s.harness != nil {
+		if got, err := s.harness.Store().GetKnowledgePoint(kpID); err == nil {
+			if got.SourceID != s.SelectedSourceID {
+				s.selectSourceInternal(got.SourceID, true)
+				kp, ok = findKP(s.KnowledgePoints, kpID)
+			}
+			if !ok {
+				kp, ok = got, true
+			}
+		}
+	}
+	if !ok {
+		s.ErrorBanner = "未找到知识点：" + kpID
+		return
+	}
+	s.ErrorBanner = ""
+	s.SelectedKPID = kpID
+	s.CurrentHintLevel = 0
+	s.scrollToChunk(kp.ChunkID)
+	s.StatusBanner = "已选择考点：" + kp.Title
+}
+
+func (s *AppState) ensureSessionInWorker(h *engine.Harness, sessionID, sourceID, title string) (string, bool) {
+	if strings.TrimSpace(sessionID) != "" {
+		return sessionID, true
+	}
+	sess, err := h.StartStudySession(sourceID, title)
+	if err != nil {
+		s.postFail("创建学习会话失败", err)
+		return "", false
+	}
+	sc := sess
+	s.postUI(func() { s.ActiveSession = &sc })
+	return sess.ID, true
+}
+
+// AskQuestionAsync 流式生成考察题并归档到对话记录。
+func (s *AppState) AskQuestionAsync() {
+	kp, ok := s.SelectedKP()
+	kpID := s.SelectedKPID
+	if !ok && kpID == "" {
+		s.ErrorBanner = "请先选择一个知识点"
+		return
+	}
+	sourceID := kp.SourceID
+	title := kp.Title
+	if sourceID == "" {
+		if src, ok := s.SelectedSource(); ok {
+			sourceID = src.ID
+		}
+	}
+	sid := ""
+	if s.ActiveSession != nil {
+		sid = s.ActiveSession.ID
+	}
+	s.StreamingText = ""
+	s.AnswerInput = ""
+	s.CurrentHintLevel = 0
+	s.launchOp("正在生成考察题…", func(h *engine.Harness, ctx context.Context) {
+		sessionID, ok := s.ensureSessionInWorker(h, sid, sourceID, title)
+		if !ok {
+			return
+		}
+		res, err := h.AskQuestion(ctx, pedagogy.AskQuestionRequest{
+			SessionID: sessionID,
+			KPID:      kpID,
+			OnChunk: func(chunk llm.StreamChunk) error {
+				if chunk.Delta != "" {
+					delta := chunk.Delta
+					s.postUI(func() { s.StreamingText += delta })
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			s.postFail("生成考察题失败", err)
+			return
+		}
+		traces := h.RecentTraces(50)
+		s.postFinish(func() {
+			s.StreamingText = ""
+			s.Messages = append(s.Messages, s.newMessage("tutor", "考察题", res.Question, "出题"))
+			s.Traces = traces
+			s.StatusBanner = "已生成考察题，请先独立作答。"
+		})
+	})
+}
+
+func guardBadge(action guardrail.Action) string {
+	switch action {
+	case guardrail.ActionRewritten:
+		return "护栏已重写（rewritten）"
+	case guardrail.ActionFallback:
+		return "护栏兜底（fallback）"
+	case guardrail.ActionPass:
+		return "护栏通过（pass）"
+	default:
+		return "护栏（" + string(action) + "）"
+	}
+}
+
+// RequestHintAsync 请求分级提示并展示护栏动作徽章。
+func (s *AppState) RequestHintAsync(level int) {
+	kp, ok := s.SelectedKP()
+	kpID := s.SelectedKPID
+	if !ok && kpID == "" {
+		s.ErrorBanner = "请先选择一个知识点"
+		return
+	}
+	lvl := pedagogy.ClampHintLevel(level)
+	attempt := strings.TrimSpace(s.AnswerInput)
+	sourceID := kp.SourceID
+	title := kp.Title
+	if sourceID == "" {
+		if src, ok := s.SelectedSource(); ok {
+			sourceID = src.ID
+		}
+	}
+	sid := ""
+	if s.ActiveSession != nil {
+		sid = s.ActiveSession.ID
+	}
+	s.launchOp(fmt.Sprintf("正在生成 L%d 提示…", lvl), func(h *engine.Harness, ctx context.Context) {
+		sessionID, ok := s.ensureSessionInWorker(h, sid, sourceID, title)
+		if !ok {
+			return
+		}
+		res, err := h.RequestHint(ctx, pedagogy.HintRequest{
+			SessionID:      sessionID,
+			KPID:           kpID,
+			Level:          lvl,
+			LearnerAttempt: attempt,
+		})
+		if err != nil {
+			s.postFail("生成提示失败", err)
+			return
+		}
+		traces := h.RecentTraces(50)
+		s.postFinish(func() {
+			if lvl > s.CurrentHintLevel {
+				s.CurrentHintLevel = lvl
+			}
+			s.Messages = append(s.Messages, s.newMessage(
+				"hint", fmt.Sprintf("L%d 提示", res.Level), res.Content, guardBadge(res.Action)))
+			s.Traces = traces
+			s.StatusBanner = fmt.Sprintf("已给出 L%d 提示（护栏：%s）", res.Level, res.Action)
+		})
+	})
+}
+
+func (s *AppState) statusLabelInternal(status memory.MasteryStatus) string {
+	switch status {
+	case memory.StatusUntested:
+		return "未测试"
+	case memory.StatusWeakness:
+		return "盲区"
+	case memory.StatusMastered:
+		return "已掌握"
+	case memory.StatusManualMastered:
+		return "人工掌握"
+	case memory.StatusManualWeakness:
+		return "人工盲区"
+	default:
+		return string(status)
+	}
+}
+
+func formatVerdictBody(res pedagogy.AnswerResult) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Rubric 命中 %d/%d，得分 %.2f。\n", res.Verdict.HitCount, res.Verdict.TotalCount, res.Verdict.Score)
+	if len(res.Verdict.MissedMustHit) > 0 {
+		b.WriteString("漏答必答项：" + strings.Join(res.Verdict.MissedMustHit, "、") + "\n")
+	}
+	fmt.Fprintf(&b, "掌握裁决：%s（原因：%s）。", masteryStatusLabel(res.Outcome.NewStatus), res.Outcome.Reason)
+	if feedback := strings.TrimSpace(res.Verdict.Feedback); feedback != "" {
+		b.WriteString("\n反馈：" + feedback)
+	}
+	if res.WeaknessID != "" {
+		b.WriteString("\n已记录盲区 ID：" + res.WeaknessID)
+	}
+	if res.ResolvedCount > 0 {
+		fmt.Fprintf(&b, "\n已归档解决 %d 条盲区。", res.ResolvedCount)
+	}
+	return b.String()
+}
+
+func masteryStatusLabel(status memory.MasteryStatus) string {
+	switch status {
+	case memory.StatusUntested:
+		return "未测试"
+	case memory.StatusWeakness:
+		return "盲区"
+	case memory.StatusMastered:
+		return "已掌握"
+	case memory.StatusManualMastered:
+		return "人工掌握"
+	case memory.StatusManualWeakness:
+		return "人工盲区"
+	default:
+		return string(status)
+	}
+}
+
+// SubmitAnswerAsync 提交作答并执行客观评分与严格掌握状态机。
+func (s *AppState) SubmitAnswerAsync() {
+	kp, ok := s.SelectedKP()
+	kpID := s.SelectedKPID
+	if !ok && kpID == "" {
+		s.ErrorBanner = "请先选择一个知识点"
+		return
+	}
+	answer := strings.TrimSpace(s.AnswerInput)
+	if answer != "" {
+		s.Messages = append(s.Messages, s.newMessage("user", "我的作答", answer, ""))
+		s.AnswerInput = ""
+	}
+	hintLevel := s.CurrentHintLevel
+	sourceID := kp.SourceID
+	title := kp.Title
+	if sourceID == "" {
+		if src, ok := s.SelectedSource(); ok {
+			sourceID = src.ID
+		}
+	}
+	sid := ""
+	if s.ActiveSession != nil {
+		sid = s.ActiveSession.ID
+	}
+	s.launchOp("正在客观评分…", func(h *engine.Harness, ctx context.Context) {
+		sessionID, ok := s.ensureSessionInWorker(h, sid, sourceID, title)
+		if !ok {
+			return
+		}
+		res, err := h.SubmitAnswer(ctx, pedagogy.SubmitAnswerRequest{
+			SessionID:     sessionID,
+			KPID:          kpID,
+			Answer:        answer,
+			HintLevelUsed: hintLevel,
+		})
+		if err != nil {
+			s.postFail("提交评分失败", err)
+			return
+		}
+		traces := h.RecentTraces(50)
+		s.postFinish(func() {
+			s.AnswerInput = ""
+			body := formatVerdictBody(res)
+			s.Messages = append(s.Messages, s.newMessage(
+				"verdict", "评分结果", body, masteryStatusLabel(res.Outcome.NewStatus)))
+			s.Traces = traces
+			s.reloadKPsForSourceInternal(sourceID)
+			s.refreshWeaknessesInternal()
+			switch {
+			case res.Outcome.NewStatus == memory.StatusMastered || res.Outcome.NewStatus == memory.StatusManualMastered:
+				s.StatusBanner = "评分通过：已独立掌握。"
+			case res.Outcome.RecordWeakness:
+				s.StatusBanner = "评分完成：已记入盲区（" + res.Outcome.Reason + "）。"
+			default:
+				s.StatusBanner = "评分完成。"
+			}
+		})
+	})
+}
+
+// GiveUpAsync 放弃当前考点并生成参考解析，同时记入盲区。
+func (s *AppState) GiveUpAsync() {
+	kp, ok := s.SelectedKP()
+	kpID := s.SelectedKPID
+	if !ok && kpID == "" {
+		s.ErrorBanner = "请先选择一个知识点"
+		return
+	}
+	sourceID := kp.SourceID
+	title := kp.Title
+	if sourceID == "" {
+		if src, ok := s.SelectedSource(); ok {
+			sourceID = src.ID
+		}
+	}
+	sid := ""
+	if s.ActiveSession != nil {
+		sid = s.ActiveSession.ID
+	}
+	s.launchOp("正在生成参考解析…", func(h *engine.Harness, ctx context.Context) {
+		sessionID, ok := s.ensureSessionInWorker(h, sid, sourceID, title)
+		if !ok {
+			return
+		}
+		res, err := h.GiveUp(ctx, sessionID, kpID)
+		if err != nil {
+			s.postFail("放弃并生成解析失败", err)
+			return
+		}
+		traces := h.RecentTraces(50)
+		s.postFinish(func() {
+			s.AnswerInput = ""
+			s.Messages = append(s.Messages, s.newMessage("verdict", "参考解析", res.Explanation, "已放弃"))
+			s.Traces = traces
+			s.reloadKPsForSourceInternal(sourceID)
+			s.refreshWeaknessesInternal()
+			s.StatusBanner = "已放弃并记入盲区。"
+		})
+	})
+}
+
+// FreeAskAsync 对原文选中片段（或 FreeAskExcerpt）进行自由追问。
+func (s *AppState) FreeAskAsync() {
+	question := strings.TrimSpace(s.FreeAskQuestion)
+	if question == "" {
+		s.ErrorBanner = "请输入自由追问问题"
+		return
+	}
+	excerpt := strings.TrimSpace(s.SelectedEditorText())
+	if excerpt == "" {
+		excerpt = strings.TrimSpace(s.FreeAskExcerpt)
+	}
+	if excerpt == "" {
+		s.ErrorBanner = "请先在原文中选中片段，或填写追问片段"
+		return
+	}
+	sourceID := s.SelectedSourceID
+	sid := ""
+	if s.ActiveSession != nil {
+		sid = s.ActiveSession.ID
+	}
+	s.FreeAskExcerpt = excerpt
+	s.Messages = append(s.Messages, s.newMessage("user", "自由追问", question, ""))
+	s.launchOp("正在自由追问…", func(h *engine.Harness, ctx context.Context) {
+		sessionID := sid
+		if sessionID == "" && sourceID != "" {
+			var ok bool
+			sessionID, ok = s.ensureSessionInWorker(h, "", sourceID, "自由追问")
+			if !ok {
+				return
+			}
+		}
+		res, err := h.FreeAsk(ctx, pedagogy.FreeAskRequest{
+			SessionID: sessionID,
+			SourceID:  sourceID,
+			Excerpt:   excerpt,
+			Question:  question,
+		})
+		if err != nil {
+			s.postFail("自由追问失败", err)
+			return
+		}
+		traces := h.RecentTraces(50)
+		s.postFinish(func() {
+			s.Messages = append(s.Messages, s.newMessage("tutor", "自由追问", res.Reply, guardBadge(res.Action)))
+			s.FreeAskQuestion = ""
+			s.FreeAskExcerpt = excerpt
+			s.Traces = traces
+			s.StatusBanner = "已返回自由追问引导。"
+		})
+	})
+}
+
+// SaveFreeAskWeaknessAsync 将自由追问发现一键收进盲区。
+func (s *AppState) SaveFreeAskWeaknessAsync() {
+	excerpt := strings.TrimSpace(s.SelectedEditorText())
+	if excerpt == "" {
+		excerpt = strings.TrimSpace(s.FreeAskExcerpt)
+	}
+	question := strings.TrimSpace(s.FreeAskQuestion)
+	if excerpt == "" && question == "" {
+		s.ErrorBanner = "没有可收进盲区的追问内容"
+		return
+	}
+	title := question
+	if title == "" {
+		title = excerpt
+	}
+	if r := []rune(title); len(r) > 24 {
+		title = string(r[:24]) + "…"
+	}
+	sourceID := s.SelectedSourceID
+	subject := ""
+	if src, ok := s.SelectedSource(); ok {
+		subject = src.Subject
+	}
+	sid := ""
+	if s.ActiveSession != nil {
+		sid = s.ActiveSession.ID
+	}
+	s.launchOp("正在收进盲区…", func(h *engine.Harness, ctx context.Context) {
+		sessionID := sid
+		if sessionID == "" && sourceID != "" {
+			var ok bool
+			sessionID, ok = s.ensureSessionInWorker(h, "", sourceID, "自由追问")
+			if !ok {
+				return
+			}
+		}
+		res, err := h.SaveFreeAskWeakness(ctx, pedagogy.SaveFreeAskWeaknessRequest{
+			SessionID: sessionID,
+			SourceID:  sourceID,
+			Subject:   subject,
+			Title:     title,
+			Excerpt:   excerpt,
+			Note:      question,
+		})
+		if err != nil {
+			s.postFail("收进盲区失败", err)
+			return
+		}
+		traces := h.RecentTraces(50)
+		s.postFinish(func() {
+			s.Messages = append(s.Messages, s.newMessage("system", "已收进盲区",
+				fmt.Sprintf("已将「%s」收进盲区。", res.Weakness.Title), "盲区"))
+			s.Traces = traces
+			s.reloadKPsForSourceInternal(sourceID)
+			s.refreshWeaknessesInternal()
+			s.FreeAskQuestion = ""
+			s.FreeAskExcerpt = ""
+			s.StatusBanner = "已收进盲区：" + res.Weakness.Title
+		})
+	})
+}
+
+// ToggleKPEnabled 启用或停用指定知识点。
+func (s *AppState) ToggleKPEnabled(kpID string, enabled bool) {
+	if s.harness == nil {
+		s.ErrorBanner = "Harness 尚未初始化"
+		return
+	}
+	kpID = strings.TrimSpace(kpID)
+	if kpID == "" {
+		kpID = s.SelectedKPID
+	}
+	if kpID == "" {
+		s.ErrorBanner = "知识点 ID 不能为空"
+		return
+	}
+	if err := s.harness.ToggleKnowledgePointEnabled(kpID, enabled); err != nil {
+		s.ErrorBanner = "切换考点启用状态失败：" + err.Error()
+		return
+	}
+	s.reloadKPsForSourceInternal(s.SelectedSourceID)
+	s.ErrorBanner = ""
+	if enabled {
+		s.StatusBanner = "已启用该考点。"
+	} else {
+		s.StatusBanner = "已停用该考点。"
+	}
+}
+
+// AddManualKP 在当前资料下手动新增一个考点。
+func (s *AppState) AddManualKP(title, summary, locator string) {
+	if s.harness == nil {
+		s.ErrorBanner = "Harness 尚未初始化"
+		return
+	}
+	src, ok := s.SelectedSource()
+	if !ok {
+		s.ErrorBanner = "请先导入并选择一份资料"
+		return
+	}
+	kp, err := s.harness.AddManualKnowledgePoint(src.ID, src.Subject, title, summary, locator)
+	if err != nil {
+		s.ErrorBanner = "新增考点失败：" + err.Error()
+		return
+	}
+	s.reloadKPsForSourceInternal(src.ID)
+	s.SelectedKPID = kp.ID
+	s.CurrentHintLevel = 0
+	s.ShowAddKP = false
+	s.NewKPTitle = ""
+	s.NewKPSummary = ""
+	s.NewKPLocator = ""
+	s.ErrorBanner = ""
+	s.StatusBanner = "已新增考点：" + kp.Title
+}
+
+// ManualOverrideKP 人工改判考点掌握状态并留痕。
+func (s *AppState) ManualOverrideKP(kpID string, status memory.MasteryStatus, reason string) {
+	if s.harness == nil {
+		s.ErrorBanner = "Harness 尚未初始化"
+		return
+	}
+	kpID = strings.TrimSpace(kpID)
+	if kpID == "" {
+		kpID = s.SelectedKPID
+	}
+	if kpID == "" {
+		s.ErrorBanner = "知识点 ID 不能为空"
+		return
+	}
+	if err := s.harness.ManualSetStatus(s.ctx, kpID, status, reason); err != nil {
+		s.ErrorBanner = "人工改判失败：" + err.Error()
+		return
+	}
+	s.reloadKPsForSourceInternal(s.SelectedSourceID)
+	s.refreshWeaknessesInternal()
+	s.refreshTracesInternal()
+	s.ShowManualModal = false
+	s.ManualReason = ""
+	s.ErrorBanner = ""
+	s.StatusBanner = "已人工改判为：" + s.StatusLabel(status)
+}
+
+// ---------- 盲区中心 ----------
+
+// RefreshWeaknesses 按当前学科与是否显示已解决过滤刷新盲区列表。
+func (s *AppState) RefreshWeaknesses() {
+	s.refreshWeaknessesInternal()
+}
+
+// StartWeaknessRetestAsync 为指定盲区单开专项复测并自动出题。
+func (s *AppState) StartWeaknessRetestAsync(weaknessID string) {
+	weaknessID = strings.TrimSpace(weaknessID)
+	if weaknessID == "" {
+		s.ErrorBanner = "盲区 ID 不能为空"
+		return
+	}
+	s.launchOp("正在开启专项复测…", func(h *engine.Harness, ctx context.Context) {
+		sess, err := h.StartWeaknessRetest(ctx, weaknessID)
+		if err != nil {
+			s.postFail("开启专项复测失败", err)
+			return
+		}
+		sourceID := sess.SourceID
+		kpID := sess.TargetKPID
+		sources, _ := h.ListSources("")
+		source, _ := h.Store().GetSource(sourceID)
+		if src, ok := findSource(sources, sourceID); ok {
+			source = src
+		}
+		chunks, _ := h.ListChunks(sourceID)
+		kps, _ := h.ListKnowledgePoints(memory.KPFilter{SourceID: sourceID})
+
+		sc := sess
+		s.postUI(func() {
+			s.ActiveTab = TabWorkbench
+			s.Sources = sources
+			s.SelectedSourceID = sourceID
+			s.Chunks = chunks
+			s.KnowledgePoints = kps
+			s.ActiveSession = &sc
+			s.SelectedKPID = kpID
+			s.CurrentHintLevel = 0
+			s.AnswerInput = ""
+			s.StreamingText = ""
+			s.FreeAskExcerpt = ""
+			s.FreeAskQuestion = ""
+			s.rebuildSourceEditor(source, chunks, s.sourceImages[sourceID])
+			if kp, ok := findKP(kps, kpID); ok {
+				s.scrollToChunk(kp.ChunkID)
+			}
+			s.Messages = append(s.Messages, s.newMessage("system", "专项复测",
+				"已开启专项复测："+sess.Title, "复测"))
+			s.StatusBanner = "已开启专项复测，正在生成考察题…"
+		})
+
+		res, err := h.AskQuestion(ctx, pedagogy.AskQuestionRequest{
+			SessionID: sess.ID,
+			KPID:      kpID,
+			OnChunk: func(chunk llm.StreamChunk) error {
+				if chunk.Delta != "" {
+					delta := chunk.Delta
+					s.postUI(func() { s.StreamingText += delta })
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			s.postFail("生成复测题失败", err)
+			return
+		}
+		traces := h.RecentTraces(50)
+		s.postFinish(func() {
+			s.StreamingText = ""
+			s.Messages = append(s.Messages, s.newMessage("tutor", "专项复测题", res.Question, "复测"))
+			s.Traces = traces
+			s.StatusBanner = "专项复测已就绪：请在不看提示的情况下独立作答。"
+		})
+	})
+}
+
+// ---------- 速查中心 ----------
+
+// SearchQuickRef 按关键词与学科检索速查卡。
+func (s *AppState) SearchQuickRef() {
+	s.searchQuickRefInternal()
+}
+
+// ExportSelectedQuickRef 将选中的速查卡导出为 Markdown 到本地笔记目录。
+func (s *AppState) ExportSelectedQuickRef() {
+	card, ok := s.SelectedCard()
+	if !ok {
+		s.ErrorBanner = "请先选择一张速查卡"
+		return
+	}
+	if s.harness == nil {
+		s.ErrorBanner = "Harness 尚未初始化"
+		return
+	}
+	notesDir := strings.TrimSpace(s.Cfg.NotesDir)
+	if notesDir == "" {
+		s.ErrorBanner = "未配置本地笔记目录"
+		return
+	}
+	path, err := s.harness.Store().ExportQuickRefDoc(notesDir, card)
+	if err != nil {
+		s.ErrorBanner = "导出速查卡失败：" + err.Error()
+		return
+	}
+	s.ErrorBanner = ""
+	s.StatusBanner = "已导出速查卡：" + path
+}
+
+// ---------- 插件与自定义规则包 ----------
+
+func shortHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:4])
+}
+
+func uniquePackID(base string, existing map[string]bool) string {
+	if strings.TrimSpace(base) == "" {
+		base = "custom"
+	}
+	id := base
+	for i := 2; existing[id]; i++ {
+		id = fmt.Sprintf("%s-%d", base, i)
+	}
+	return id
+}
+
+// SelectRulePack 切换当前生效规则包并重建 Harness。
+func (s *AppState) SelectRulePack(packID string) {
+	packID = strings.TrimSpace(packID)
+	var found plugin.RulePack
+	ok := false
+	for _, p := range s.AllPacks {
+		if p.ID == packID {
+			found, ok = p, true
+			break
+		}
+	}
+	if !ok {
+		if p, exists := plugin.FindBuiltinPack(packID); exists {
+			found, ok = p, true
+		}
+	}
+	if !ok {
+		s.ErrorBanner = "未找到规则包：" + packID
+		return
+	}
+	s.Cfg.ActivePackID = found.ID
+	s.Cfg.EnableSemanticCheck = found.EnableSemanticCheck
+	s.Cfg.GuardPresetOverride = ""
+	if !s.saveConfig() {
+		return
+	}
+	if err := s.ReloadHarness(); err != nil {
+		return
+	}
+	s.ErrorBanner = ""
+	s.StatusBanner = "已切换规则包：" + found.Name
+}
+
+// SetLayer2Semantic 开关第二层语义防剧透复查。
+func (s *AppState) SetLayer2Semantic(enabled bool) {
+	s.Cfg.EnableSemanticCheck = enabled
+	if !s.saveConfig() {
+		return
+	}
+	if err := s.ReloadHarness(); err != nil {
+		return
+	}
+	s.ErrorBanner = ""
+	if enabled {
+		s.StatusBanner = "已开启第二层语义防剧透复查。"
+	} else {
+		s.StatusBanner = "已关闭第二层语义防剧透复查。"
+	}
+}
+
+// SetGuardPresetOverride 覆盖护栏松紧档位（空字符串表示恢复规则包默认）。
+func (s *AppState) SetGuardPresetOverride(preset string) {
+	preset = strings.TrimSpace(preset)
+	if !validPresetOverride(preset) {
+		s.ErrorBanner = "护栏档位仅支持 strict/balanced/relaxed 或留空"
+		return
+	}
+	s.Cfg.GuardPresetOverride = preset
+	if !s.saveConfig() {
+		return
+	}
+	if err := s.ReloadHarness(); err != nil {
+		return
+	}
+	s.ErrorBanner = ""
+	if preset == "" {
+		s.StatusBanner = "已恢复规则包默认护栏档位。"
+	} else {
+		s.StatusBanner = "已应用护栏档位覆盖：" + preset
+	}
+}
+
+// SaveCustomRulePack 将表单中的自定义规则包保存到配置并启用。
+func (s *AppState) SaveCustomRulePack() {
+	name := strings.TrimSpace(s.CustomPackName)
+	desc := strings.TrimSpace(s.CustomPackDesc)
+	presetRaw := strings.TrimSpace(s.CustomPackPreset)
+	directives := strings.TrimSpace(s.CustomPackDirectives)
+	if name == "" {
+		s.ErrorBanner = "请填写规则包名称"
+		return
+	}
+	if directives == "" {
+		s.ErrorBanner = "请填写教学风格指令"
+		return
+	}
+	preset := plugin.PresetBalanced
+	if presetRaw != "" {
+		switch plugin.GuardPreset(presetRaw) {
+		case plugin.PresetStrict, plugin.PresetBalanced, plugin.PresetRelaxed:
+			preset = plugin.GuardPreset(presetRaw)
+		default:
+			s.ErrorBanner = "护栏档位仅支持 strict/balanced/relaxed"
+			return
+		}
+	}
+	existing := map[string]bool{}
+	for _, p := range plugin.BuiltinRulePacks() {
+		existing[p.ID] = true
+	}
+	for _, p := range s.Cfg.CustomPacks {
+		existing[p.ID] = true
+	}
+	id := uniquePackID("custom-"+shortHash(name+"\x00"+directives), existing)
+	pack := plugin.RulePack{
+		ID:                  id,
+		Name:                name,
+		Description:         desc,
+		Author:              "用户",
+		Builtin:             false,
+		StyleDirectives:     directives,
+		GuardPreset:         preset,
+		EnableSemanticCheck: s.Cfg.EnableSemanticCheck,
+	}
+	oldPackID := s.Cfg.ActivePackID
+	oldOverride := s.Cfg.GuardPresetOverride
+	s.Cfg.CustomPacks = append(s.Cfg.CustomPacks, pack)
+	s.Cfg.ActivePackID = id
+	s.Cfg.GuardPresetOverride = ""
+	if !s.saveConfig() {
+		s.Cfg.CustomPacks = s.Cfg.CustomPacks[:len(s.Cfg.CustomPacks)-1]
+		s.Cfg.ActivePackID = oldPackID
+		s.Cfg.GuardPresetOverride = oldOverride
+		return
+	}
+	s.reloadAllPacks()
+	if err := s.ReloadHarness(); err != nil {
+		return
+	}
+	s.CustomPackName = ""
+	s.CustomPackDesc = ""
+	s.CustomPackPreset = ""
+	s.CustomPackDirectives = ""
+	s.ErrorBanner = ""
+	s.StatusBanner = "已保存并启用自定义规则包：" + pack.Name
+}
+
+// ImportRulePackDialog 弹出文件选择框导入 JSON/YAML 规则包。
+func (s *AppState) ImportRulePackDialog() {
+	paths, err := openDialogSafe(mygo.OpenDialogOptions{
+		Parent: s.window,
+		Title:  "导入规则包",
+		Filters: []mygo.FileFilter{{
+			Name:       "规则包",
+			Extensions: []string{"yaml", "yml", "json"},
+		}},
+	})
+	if err != nil {
+		s.ErrorBanner = "打开文件选择框失败：" + err.Error()
+		return
+	}
+	if len(paths) == 0 {
+		return
+	}
+	pack, err := plugin.LoadRulePackFile(paths[0])
+	if err != nil {
+		s.ErrorBanner = "导入规则包失败：" + err.Error()
+		return
+	}
+	existing := map[string]bool{}
+	for _, p := range plugin.BuiltinRulePacks() {
+		existing[p.ID] = true
+	}
+	for _, p := range s.Cfg.CustomPacks {
+		existing[p.ID] = true
+	}
+	pack.Builtin = false
+	if strings.TrimSpace(pack.ID) == "" || existing[pack.ID] {
+		pack.ID = uniquePackID("custom-"+shortHash(pack.Name+"\x00"+pack.StyleDirectives), existing)
+	}
+	s.Cfg.CustomPacks = append(s.Cfg.CustomPacks, pack)
+	s.Cfg.ActivePackID = pack.ID
+	s.Cfg.GuardPresetOverride = ""
+	if !s.saveConfig() {
+		return
+	}
+	s.reloadAllPacks()
+	if err := s.ReloadHarness(); err != nil {
+		return
+	}
+	s.ErrorBanner = ""
+	s.StatusBanner = "已导入并启用规则包：" + pack.Name
+}
+
+// ExportRulePackDialog 弹出保存对话框导出指定规则包。
+func (s *AppState) ExportRulePackDialog(pack plugin.RulePack) {
+	defaultName := strings.TrimSpace(pack.ID)
+	if defaultName == "" {
+		defaultName = "rulepack"
+	}
+	path, err := saveDialogSafe(mygo.SaveDialogOptions{
+		Parent:      s.window,
+		Title:       "导出规则包",
+		DefaultPath: defaultName + ".yaml",
+		Filters: []mygo.FileFilter{
+			{Name: "YAML 规则包", Extensions: []string{"yaml", "yml"}},
+			{Name: "JSON 规则包", Extensions: []string{"json"}},
+		},
+	})
+	if err != nil {
+		s.ErrorBanner = "打开保存对话框失败：" + err.Error()
+		return
+	}
+	if strings.TrimSpace(path) == "" {
+		return
+	}
+	if err := plugin.SaveRulePackFile(path, pack); err != nil {
+		s.ErrorBanner = "导出规则包失败：" + err.Error()
+		return
+	}
+	s.ErrorBanner = ""
+	s.StatusBanner = "已导出规则包：" + path
+}
+
+// ---------- 设置与规范 ----------
+
+// CurrentCapabilities 返回当前模型供应商的能力声明。
+func (s *AppState) CurrentCapabilities() llm.Capabilities {
+	if s.provider != nil {
+		return s.provider.Capabilities()
+	}
+	return llm.Capabilities{}
+}
+
+// SaveSettings 保存设置与 API Key（仅写入系统凭据），并重建 Harness。
+func (s *AppState) SaveSettings() {
+	cfg := s.Cfg
+	cfg.ProviderMode = strings.TrimSpace(cfg.ProviderMode)
+	if cfg.ProviderMode == "" {
+		cfg.ProviderMode = defaultProviderMode
+	}
+	switch cfg.ProviderMode {
+	case "mock", "openai", "ollama":
+	default:
+		s.ErrorBanner = "不支持的模型供应商模式：" + cfg.ProviderMode
+		return
+	}
+	cfg.BaseURL = strings.TrimSpace(cfg.BaseURL)
+	if cfg.ProviderMode == "ollama" && cfg.BaseURL == "" {
+		cfg.BaseURL = defaultOllamaBaseURL
+	}
+	if cfg.BaseURL == "" {
+		cfg.BaseURL = defaultOpenAIBaseURL
+	}
+	cfg.Model = strings.TrimSpace(cfg.Model)
+	if cfg.Model == "" {
+		cfg.Model = defaultModel
+	}
+	cfg.SupportsVision = strings.TrimSpace(cfg.SupportsVision)
+	if cfg.SupportsVision == "" {
+		cfg.SupportsVision = defaultVisionMode
+	}
+	switch cfg.SupportsVision {
+	case "auto", "yes", "no":
+	default:
+		s.ErrorBanner = "SupportsVision 仅支持 auto/yes/no"
+		return
+	}
+	cfg.NotesDir = strings.TrimSpace(cfg.NotesDir)
+	if cfg.NotesDir == "" {
+		cfg.NotesDir = filepath.Join(s.configDir, "notes")
+	}
+	cfg.DBPath = strings.TrimSpace(cfg.DBPath)
+	if cfg.DBPath == "" {
+		cfg.DBPath = filepath.Join(s.configDir, "aporis.db")
+	}
+	cfg.AgentSpecPath = strings.TrimSpace(cfg.AgentSpecPath)
+	if cfg.AgentSpecPath == "" {
+		cfg.AgentSpecPath = engine.ResolveAgentSpecPath("")
+	}
+	cfg.ActivePackID = strings.TrimSpace(cfg.ActivePackID)
+	if cfg.ActivePackID == "" {
+		cfg.ActivePackID = defaultPackID
+	}
+	cfg.GuardPresetOverride = strings.TrimSpace(cfg.GuardPresetOverride)
+	if !validPresetOverride(cfg.GuardPresetOverride) {
+		s.ErrorBanner = "护栏档位仅支持 strict/balanced/relaxed 或留空"
+		return
+	}
+	if key := strings.TrimSpace(s.APIKeyInput); key != "" {
+		if err := s.secrets.Set(apiKeySecretKey, key); err != nil {
+			s.ErrorBanner = "保存 API Key 失败：" + err.Error()
+			return
+		}
+		s.APIKeySaved = true
+	}
+	s.Cfg = cfg
+	if !s.saveConfig() {
+		return
+	}
+	if err := s.ReloadHarness(); err != nil {
+		return
+	}
+	s.ErrorBanner = ""
+	s.StatusBanner = "设置已保存并生效。"
+	s.RefreshAll()
+}
+
+// ClearAPIKey 清除系统凭据中保存的 API Key。
+func (s *AppState) ClearAPIKey() {
+	if err := s.secrets.Delete(apiKeySecretKey); err != nil {
+		s.ErrorBanner = "清除 API Key 失败：" + err.Error()
+		return
+	}
+	s.APIKeyInput = ""
+	s.APIKeySaved = false
+	if s.harness != nil {
+		if err := s.ReloadHarness(); err != nil {
+			return
+		}
+	}
+	s.ErrorBanner = ""
+	s.StatusBanner = "已清除保存的 API Key。"
+}
+
+// PickNotesDirDialog 弹出目录选择框设置本地笔记目录。
+func (s *AppState) PickNotesDirDialog() {
+	paths, err := openDialogSafe(mygo.OpenDialogOptions{
+		Parent:    s.window,
+		Title:     "选择本地笔记目录",
+		Directory: true,
+	})
+	if err != nil {
+		s.ErrorBanner = "打开目录选择框失败：" + err.Error()
+		return
+	}
+	if len(paths) == 0 || strings.TrimSpace(paths[0]) == "" {
+		return
+	}
+	s.Cfg.NotesDir = paths[0]
+	if !s.saveConfig() {
+		return
+	}
+	if err := s.ReloadHarness(); err != nil {
+		return
+	}
+	s.ErrorBanner = ""
+	s.StatusBanner = "笔记目录已更新：" + paths[0]
+}
+
+// SaveAgentSpecDraft 将 Agent 规范草稿写回磁盘并重新加载 Harness。
+func (s *AppState) SaveAgentSpecDraft() {
+	path := strings.TrimSpace(s.Cfg.AgentSpecPath)
+	if path == "" {
+		path = engine.ResolveAgentSpecPath("")
+		s.Cfg.AgentSpecPath = path
+	}
+	if err := engine.SaveAgentSpec(path, s.AgentSpecDraft); err != nil {
+		s.ErrorBanner = "保存 Agent 规范失败：" + err.Error()
+		return
+	}
+	s.AgentSpecStatus = fmt.Sprintf("已保存（%d 字）", utf8.RuneCountInString(s.AgentSpecDraft))
+	if !s.saveConfig() {
+		return
+	}
+	if err := s.ReloadHarness(); err != nil {
+		return
+	}
+	s.ErrorBanner = ""
+	s.StatusBanner = "Agent 规范已保存并生效。"
+}
+
+// ReloadAgentSpecDraft 从磁盘重新读取 Agent 规范到草稿并生效。
+func (s *AppState) ReloadAgentSpecDraft() {
+	path := strings.TrimSpace(s.Cfg.AgentSpecPath)
+	if path == "" {
+		path = engine.ResolveAgentSpecPath("")
+	}
+	spec, err := engine.LoadAgentSpec(path)
+	if err != nil {
+		s.AgentSpecStatus = "未加载：" + err.Error()
+		s.ErrorBanner = "读取 Agent 规范失败：" + err.Error()
+		return
+	}
+	s.AgentSpecDraft = spec
+	s.AgentSpecStatus = fmt.Sprintf("已加载（%d 字）", utf8.RuneCountInString(spec))
+	if s.harness != nil {
+		if err := s.ReloadHarness(); err != nil {
+			return
+		}
+	}
+	s.ErrorBanner = ""
+	s.StatusBanner = "已重新载入 Agent 规范。"
+}
+
+// ---------- 视图辅助 ----------
+
+// KPProgress 统计当前资料下已掌握、盲区、未测试与总数。
+func (s *AppState) KPProgress() (mastered, weakness, untested, total int) {
+	total = len(s.KnowledgePoints)
+	for _, kp := range s.KnowledgePoints {
+		switch kp.Status {
+		case memory.StatusMastered, memory.StatusManualMastered:
+			mastered++
+		case memory.StatusWeakness, memory.StatusManualWeakness:
+			weakness++
+		default:
+			untested++
+		}
+	}
+	return
+}
+
+// StatusLabel 返回掌握状态的中文标签。
+func (s *AppState) StatusLabel(status memory.MasteryStatus) string {
+	return s.statusLabelInternal(status)
+}
+
+// SelectedKP 返回当前选中的知识点。
+func (s *AppState) SelectedKP() (memory.KnowledgePoint, bool) {
+	return findKP(s.KnowledgePoints, s.SelectedKPID)
+}
+
+// SelectedSource 返回当前选中的资料。
+func (s *AppState) SelectedSource() (memory.Source, bool) {
+	return findSource(s.Sources, s.SelectedSourceID)
+}
+
+// SelectedCard 返回当前选中的速查卡。
+func (s *AppState) SelectedCard() (memory.QuickRefCard, bool) {
+	for _, card := range s.QuickRefCards {
+		if card.ID == s.SelectedCardID {
+			return card, true
+		}
+	}
+	return memory.QuickRefCard{}, false
+}
+
+// LatestTraceText 返回最近一条「Harness 透视」的中文格式化文本。
+func (s *AppState) LatestTraceText() string {
+	if len(s.Traces) == 0 {
+		return ""
+	}
+	return engine.FormatTrace(s.Traces[len(s.Traces)-1])
+}
+
+// SelectedEditorText 返回原文编辑器当前选中的片段。
+func (s *AppState) SelectedEditorText() string {
+	if s.SourceEditor == nil {
+		return ""
+	}
+	return s.SourceEditor.SelectedText()
+}

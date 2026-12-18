@@ -45,11 +45,15 @@ func NewTutor(cfg TutorConfig) (*Tutor, error) {
 	return &Tutor{cfg: cfg, assembler: cfg.Assembler, guard: cfg.Guard}, nil
 }
 
-func directives(extra string) string {
-	if extra == "" {
-		return singleStepDiscipline
+func (t *Tutor) directives(extra string) string {
+	parts := []string{singleStepDiscipline}
+	if s := strings.TrimSpace(t.cfg.StyleDirectives); s != "" {
+		parts = append(parts, s)
 	}
-	return singleStepDiscipline + "\n\n" + extra
+	if s := strings.TrimSpace(extra); s != "" {
+		parts = append(parts, s)
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 func hintLevelInstruction(level int) string {
@@ -66,7 +70,7 @@ func hintLevelInstruction(level int) string {
 func (t *Tutor) assemble(in hctx.AssembleInput) (hctx.AssembledContext, error) {
 	in.AgentSpec = t.cfg.AgentSpec
 	if in.SystemDirectives == "" {
-		in.SystemDirectives = singleStepDiscipline
+		in.SystemDirectives = t.directives("")
 	}
 	if in.Budget == (hctx.Budget{}) {
 		in.Budget = t.cfg.Budget
@@ -76,7 +80,7 @@ func (t *Tutor) assemble(in hctx.AssembleInput) (hctx.AssembledContext, error) {
 
 func (t *Tutor) assembleKP(kp memory.KnowledgePoint, chunks []memory.Chunk, weak []memory.Weakness, history []hctx.Turn, userTurn, query, sys string) (hctx.AssembledContext, error) {
 	return t.assemble(hctx.AssembleInput{
-		SystemDirectives: directives(sys), Query: query, FocusChunkID: kp.ChunkID, Chunks: chunks,
+		SystemDirectives: t.directives(sys), Query: query, FocusChunkID: kp.ChunkID, Chunks: chunks,
 		RelatedWeaknesses: weak, History: history,
 		CurrentUserTurn: hctx.Turn{Role: llm.RoleUser, Content: userTurn},
 	})
@@ -506,7 +510,7 @@ func (t *Tutor) FreeAsk(ctx context.Context, req FreeAskRequest) (FreeAskResult,
 		}
 	}
 	ac, err := t.assemble(hctx.AssembleInput{
-		SystemDirectives: directives("你是自由追问导师。针对学习者选中的原文片段做引导式讲解，先追问/拆解一步，不直接抛出完整答案或完整代码。"),
+		SystemDirectives: t.directives("你是自由追问导师。针对学习者选中的原文片段做引导式讲解，先追问/拆解一步，不直接抛出完整答案或完整代码。"),
 		Query:            query, Chunks: chunks, History: req.History,
 		CurrentUserTurn: hctx.Turn{Role: llm.RoleUser, Content: "原文片段：\n" + strings.TrimSpace(req.Excerpt) + "\n\n学习者追问：" + query},
 	})

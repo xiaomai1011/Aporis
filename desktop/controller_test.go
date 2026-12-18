@@ -1,0 +1,511 @@
+package main
+
+import (
+	"bytes"
+	"image"
+	"image/png"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/xiaomai1011/pedagogy-harness/core/engine"
+	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+)
+
+func settle(st *AppState) {
+	st.WaitIdle()
+	st.DrainPending()
+}
+
+func lastMessage(st *AppState) *ChatMessage {
+	if len(st.Messages) == 0 {
+		return &ChatMessage{}
+	}
+	return &st.Messages[len(st.Messages)-1]
+}
+
+func findKPByTitle(st *AppState, substr string) (memory.KnowledgePoint, bool) {
+	for _, kp := range st.KnowledgePoints {
+		if strings.Contains(kp.Title, substr) {
+			return kp, true
+		}
+	}
+	return memory.KnowledgePoint{}, false
+}
+
+func writeTestPNG(t *testing.T, dir string) string {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 4, 3))
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	path := filepath.Join(dir, "shot.png")
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatalf("写入测试图片失败: %v", err)
+	}
+	return path
+}
+
+func TestConfigDefaultsRoundTripAndNoAPIKey(t *testing.T) {
+	dir := t.TempDir()
+	cfg := DefaultAppConfig(dir)
+	if cfg.ProviderMode != "mock" {
+		t.Fatalf("默认 ProviderMode = %q, want mock", cfg.ProviderMode)
+	}
+	if cfg.BaseURL != "https://api.openai.com/v1" {
+		t.Fatalf("默认 BaseURL = %q", cfg.BaseURL)
+	}
+	if cfg.Model != "gpt-4o" || cfg.SupportsVision != "auto" {
+		t.Fatalf("默认模型配置不符: %+v", cfg)
+	}
+	if cfg.NotesDir != filepath.Join(dir, "notes") || cfg.DBPath != filepath.Join(dir, "aporis.db") {
+		t.Fatalf("默认路径不符: notes=%q db=%q", cfg.NotesDir, cfg.DBPath)
+	}
+	if cfg.ActivePackID != "ladder" || !cfg.DarkMode || cfg.EnableSemanticCheck {
+		t.Fatalf("默认开关不符: %+v", cfg)
+	}
+	if cfg.AgentSpecPath != engine.ResolveAgentSpecPath("") {
+		t.Fatalf("默认 AgentSpecPath = %q, want %q", cfg.AgentSpecPath, engine.ResolveAgentSpecPath(""))
+	}
+
+	// 缺失配置文件返回默认值。
+	missingDir := t.TempDir()
+	loadedMissing, err := LoadAppConfig(missingDir)
+	if err != nil {
+		t.Fatalf("LoadAppConfig(missing): %v", err)
+	}
+	if loadedMissing.ProviderMode != "mock" || !loadedMissing.DarkMode {
+		t.Fatalf("缺失配置默认值不符: %+v", loadedMissing)
+	}
+
+	// 保存与读取；ollama 空 BaseURL 自动回填本地默认地址。
+	cfg.ProviderMode = "ollama"
+	cfg.BaseURL = ""
+	cfg.Model = "qwen2.5:7b"
+	if err := SaveAppConfig(dir, cfg); err != nil {
+		t.Fatalf("SaveAppConfig: %v", err)
+	}
+	loaded, err := LoadAppConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadAppConfig: %v", err)
+	}
+	if loaded.ProviderMode != "ollama" || loaded.BaseURL != "http://127.0.0.1:11434/v1" || loaded.Model != "qwen2.5:7b" {
+		t.Fatalf("读取配置不符: %+v", loaded)
+	}
+
+	// 通过控制器保存 API Key：只进凭据存储，绝不写入 config.json。
+	secrets := newMemorySecretStore()
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: secrets})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+	secret := "sk-test-secret-must-not-appear-in-config"
+	st.Cfg.ProviderMode = "mock"
+	st.APIKeyInput = secret
+	st.SaveSettings()
+	if !st.APIKeySaved {
+		t.Fatal("APIKeySaved 应为 true")
+	}
+	got, err := secrets.Get(apiKeySecretKey)
+	if err != nil || got != secret {
+		t.Fatalf("凭据存储中的 API Key 不符: got=%q err=%v", got, err)
+	}
+	configPath := filepath.Join(dir, "config.json")
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("读取 config.json: %v", err)
+	}
+	if strings.Contains(string(data), secret) {
+		t.Fatalf("config.json 不应包含 API Key")
+	}
+
+	st.ClearAPIKey()
+	if st.APIKeySaved {
+		t.Fatal("ClearAPIKey 后 APIKeySaved 应为 false")
+	}
+	if got, _ := secrets.Get(apiKeySecretKey); got != "" {
+		t.Fatalf("ClearAPIKey 后凭据应被清除，got=%q", got)
+	}
+	data, _ = os.ReadFile(configPath)
+	if strings.Contains(string(data), secret) {
+		t.Fatalf("ClearAPIKey 后 config.json 仍不应包含 API Key")
+	}
+}
+
+func TestControllerEndToEndFlow(t *testing.T) {
+	dir := t.TempDir()
+	secrets := newMemorySecretStore()
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: secrets})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+
+	var invalidations atomic.Int32
+	st.SetInvalidate(func() { invalidations.Add(1) })
+
+	if st.ActiveTab != TabWorkbench {
+		t.Fatalf("默认 ActiveTab = %q", st.ActiveTab)
+	}
+	if len(st.AllPacks) < 3 {
+		t.Fatalf("内置规则包数量不足: %d", len(st.AllPacks))
+	}
+	if st.SourceEditor == nil || !st.SourceEditor.ReadOnly || !st.SourceEditor.SoftWrap {
+		t.Fatalf("SourceEditor 初始化不符: %+v", st.SourceEditor)
+	}
+
+	// 1. 一键导入内置样例。
+	st.LoadSampleMaterialAsync()
+	settle(st)
+	if len(st.Sources) != 1 {
+		t.Fatalf("导入后资料数 = %d, want 1", len(st.Sources))
+	}
+	if st.SelectedSourceID == "" || len(st.Chunks) == 0 {
+		t.Fatalf("导入后未选中资料或切片为空: source=%q chunks=%d", st.SelectedSourceID, len(st.Chunks))
+	}
+	if len(st.KnowledgePoints) < 2 {
+		t.Fatalf("抽取考点数 = %d, want >= 2", len(st.KnowledgePoints))
+	}
+	if len(st.QuickRefCards) < 2 {
+		t.Fatalf("速查卡数 = %d, want >= 2", len(st.QuickRefCards))
+	}
+	if st.ActiveSession == nil || st.ActiveSession.Mode != memory.SessionStudy {
+		t.Fatalf("未创建学习会话: %+v", st.ActiveSession)
+	}
+	editorText := st.SourceEditor.Buffer.String()
+	if !strings.Contains(editorText, "TCP 建立连接") {
+		t.Fatalf("只读原文未重建: %q", editorText)
+	}
+	if st.SourceEditor.Buffer.Language() == nil {
+		t.Fatal("Markdown 原文应自动识别编辑器语言")
+	}
+
+	tcpKP, ok := findKPByTitle(st, "TCP")
+	if !ok {
+		t.Fatalf("未找到 TCP 考点: %+v", st.KnowledgePoints)
+	}
+	st.SelectKP(tcpKP.ID)
+	if st.SelectedKPID != tcpKP.ID || st.CurrentHintLevel != 0 {
+		t.Fatalf("SelectKP 状态不符: selected=%q hint=%d", st.SelectedKPID, st.CurrentHintLevel)
+	}
+
+	// 2. 流式出题。
+	before := invalidations.Load()
+	st.AskQuestionAsync()
+	settle(st)
+	if invalidations.Load() <= before+5 {
+		t.Fatalf("流式输出应触发多次界面刷新，实际增量 %d", invalidations.Load()-before)
+	}
+	if st.Busy {
+		t.Fatal("出题完成后 Busy 应为 false")
+	}
+	msg := lastMessage(st)
+	if msg.Role != "tutor" || !strings.Contains(msg.Body, "TCP") {
+		t.Fatalf("考察题消息不符: %+v", msg)
+	}
+	if st.StreamingText != "" {
+		t.Fatalf("归档后 StreamingText 应清空，实际 %q", st.StreamingText)
+	}
+	if len(st.Traces) == 0 {
+		t.Fatal("出题后应记录 Harness 透视")
+	}
+
+	// 3. L1 提示：首轮泄题 → 护栏重写留痕。
+	st.RequestHintAsync(1)
+	settle(st)
+	if st.CurrentHintLevel != 1 {
+		t.Fatalf("CurrentHintLevel = %d, want 1", st.CurrentHintLevel)
+	}
+	hintMsg := lastMessage(st)
+	if hintMsg.Role != "hint" {
+		t.Fatalf("提示消息角色 = %q", hintMsg.Role)
+	}
+	if !strings.Contains(hintMsg.Badge, "rewritten") || !strings.Contains(hintMsg.Badge, "重写") {
+		t.Fatalf("提示徽章应显示护栏重写动作: %q", hintMsg.Badge)
+	}
+	if strings.Contains(hintMsg.Body, "答案是") {
+		t.Fatalf("护栏重写后的提示不应包含泄题句式: %q", hintMsg.Body)
+	}
+	traceText := st.LatestTraceText()
+	if !strings.Contains(traceText, "护栏动作：rewritten") || !strings.Contains(traceText, "初始 1 / 最终 0") {
+		t.Fatalf("透视文本未体现护栏重写留痕: %s", traceText)
+	}
+
+	// 4. 用过提示后答对：强锁盲区。
+	st.AnswerInput = "客户端先发送 SYN 报文，服务端回复 SYN+ACK 报文，客户端再发送 ACK 报文。"
+	st.SubmitAnswerAsync()
+	settle(st)
+	verdictMsg := lastMessage(st)
+	if verdictMsg.Role != "verdict" || !strings.Contains(verdictMsg.Body, "used_hint_L1") {
+		t.Fatalf("评分结果应记录用过提示原因: %+v", verdictMsg)
+	}
+	kpAfter, _ := st.SelectedKP()
+	if kpAfter.Status != memory.StatusWeakness {
+		t.Fatalf("用过提示后考点状态 = %q, want weakness", kpAfter.Status)
+	}
+	if len(st.Weaknesses) != 1 {
+		t.Fatalf("活跃盲区数 = %d, want 1", len(st.Weaknesses))
+	}
+	weaknessID := st.Weaknesses[0].ID
+
+	// 5. 专项复测：切回工作台、清零提示并自动出题。
+	st.StartWeaknessRetestAsync(weaknessID)
+	settle(st)
+	if st.ActiveTab != TabWorkbench {
+		t.Fatalf("复测后 ActiveTab = %q, want workbench", st.ActiveTab)
+	}
+	if st.ActiveSession == nil || st.ActiveSession.Mode != memory.SessionWeaknessRetest || st.ActiveSession.TargetKPID != tcpKP.ID {
+		t.Fatalf("复测会话不符: %+v", st.ActiveSession)
+	}
+	if st.SelectedKPID != tcpKP.ID || st.CurrentHintLevel != 0 {
+		t.Fatalf("复测定位不符: kp=%q hint=%d", st.SelectedKPID, st.CurrentHintLevel)
+	}
+	retestMsg := lastMessage(st)
+	if retestMsg.Role != "tutor" || retestMsg.Title != "专项复测题" || retestMsg.Body == "" {
+		t.Fatalf("复测未自动出题: %+v", retestMsg)
+	}
+
+	// 6. 零提示独立答对：掌握升级，活跃盲区清零并归档。
+	st.AnswerInput = "三次握手用于确认双方收发能力正常，并同步初始序列号。"
+	st.SubmitAnswerAsync()
+	settle(st)
+	kpMastered, _ := st.SelectedKP()
+	if kpMastered.Status != memory.StatusMastered {
+		t.Fatalf("复测后考点状态 = %q, want mastered", kpMastered.Status)
+	}
+	if len(st.Weaknesses) != 0 {
+		t.Fatalf("复测通过后活跃盲区应清零，实际 %d", len(st.Weaknesses))
+	}
+	st.ShowResolvedWeaknesses = true
+	st.RefreshWeaknesses()
+	foundResolved := false
+	for _, w := range st.Weaknesses {
+		if w.ID == weaknessID && w.Status == memory.WeaknessResolved {
+			foundResolved = true
+		}
+	}
+	if !foundResolved {
+		t.Fatalf("未找到已归档盲区: %+v", st.Weaknesses)
+	}
+	mastered, weakness, untested, total := st.KPProgress()
+	if mastered < 1 || mastered+weakness+untested != total || total != len(st.KnowledgePoints) {
+		t.Fatalf("KPProgress 不符: mastered=%d weakness=%d untested=%d total=%d", mastered, weakness, untested, total)
+	}
+	if st.StatusLabel(memory.StatusMastered) != "已掌握" || st.StatusLabel(memory.StatusWeakness) != "盲区" {
+		t.Fatal("StatusLabel 中文标签不符")
+	}
+
+	// 7. 速查检索与导出。
+	st.QuickRefQuery = "握手"
+	st.QuickRefSubject = ""
+	st.SearchQuickRef()
+	if len(st.QuickRefCards) == 0 || st.SelectedCardID == "" {
+		t.Fatalf("速查检索结果为空: %+v", st.QuickRefCards)
+	}
+	if _, ok := st.SelectedCard(); !ok {
+		t.Fatal("SelectedCard 应返回当前卡片")
+	}
+	st.ExportSelectedQuickRef()
+	if st.ErrorBanner != "" {
+		t.Fatalf("导出速查卡失败: %s", st.ErrorBanner)
+	}
+	quickRefDir := filepath.Join(st.Cfg.NotesDir, "quickref")
+	if _, err := os.Stat(quickRefDir); err != nil {
+		t.Fatalf("速查卡导出目录未生成: %v", err)
+	}
+
+	// 8. 手动考点、启停与人工改判。
+	beforeKPs := len(st.KnowledgePoints)
+	st.AddManualKP("手动考点", "手动摘要", "L1")
+	if len(st.KnowledgePoints) != beforeKPs+1 {
+		t.Fatalf("手动新增考点失败: before=%d after=%d", beforeKPs, len(st.KnowledgePoints))
+	}
+	manualID := st.SelectedKPID
+	st.ToggleKPEnabled(manualID, false)
+	manualKP, _ := st.SelectedKP()
+	if manualKP.Enabled {
+		t.Fatal("ToggleKPEnabled(false) 未生效")
+	}
+	st.ManualOverrideKP(manualID, memory.StatusManualMastered, "人工确认掌握")
+	manualKP, _ = st.SelectedKP()
+	if manualKP.Status != memory.StatusManualMastered {
+		t.Fatalf("人工改判未生效: %q", manualKP.Status)
+	}
+
+	// 9. Agent 规范保存与重新载入。
+	specPath := filepath.Join(dir, "agent.md")
+	st.Cfg.AgentSpecPath = specPath
+	st.AgentSpecDraft = "# 自定义规范\n请先引导学习者定位原文，再逐步追问。"
+	st.SaveAgentSpecDraft()
+	savedSpec, err := os.ReadFile(specPath)
+	if err != nil || string(savedSpec) != st.AgentSpecDraft {
+		t.Fatalf("Agent 规范未写入磁盘: err=%v content=%q", err, string(savedSpec))
+	}
+	if !strings.Contains(st.AgentSpecStatus, "已加载") {
+		t.Fatalf("AgentSpecStatus = %q", st.AgentSpecStatus)
+	}
+	if err := os.WriteFile(specPath, []byte("# 外部更新\n保持单步聚焦。"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st.ReloadAgentSpecDraft()
+	if !strings.Contains(st.AgentSpecDraft, "外部更新") {
+		t.Fatalf("ReloadAgentSpecDraft 未更新草稿: %q", st.AgentSpecDraft)
+	}
+
+	// 10. 规则包切换与自定义保存。
+	st.SelectRulePack("feynman")
+	if st.ActiveRulePack().ID != "feynman" || st.Cfg.ActivePackID != "feynman" {
+		t.Fatalf("规则包切换失败: active=%q cfg=%q", st.ActiveRulePack().ID, st.Cfg.ActivePackID)
+	}
+	if !st.Cfg.EnableSemanticCheck {
+		t.Fatal("费曼规则包应启用第二层语义复查")
+	}
+	st.CustomPackName = "源码边界"
+	st.CustomPackDesc = "围绕边界条件追问"
+	st.CustomPackPreset = "strict"
+	st.CustomPackDirectives = "围绕源码实现追问边界输入与异常回退路径。"
+	st.SaveCustomRulePack()
+	if len(st.Cfg.CustomPacks) != 1 {
+		t.Fatalf("自定义规则包数量 = %d, want 1", len(st.Cfg.CustomPacks))
+	}
+	custom := st.Cfg.CustomPacks[0]
+	if st.ActiveRulePack().ID != custom.ID || st.Cfg.ActivePackID != custom.ID {
+		t.Fatalf("自定义规则包未启用: active=%q custom=%q", st.ActiveRulePack().ID, custom.ID)
+	}
+	foundCustom := false
+	for _, p := range st.AllPacks {
+		if p.ID == custom.ID {
+			foundCustom = true
+		}
+	}
+	if !foundCustom {
+		t.Fatal("AllPacks 未包含自定义规则包")
+	}
+	cfgData, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil || !strings.Contains(string(cfgData), "源码边界") {
+		t.Fatalf("config.json 未持久化自定义规则包: err=%v", err)
+	}
+	if st.CustomPackName != "" || st.CustomPackDirectives != "" {
+		t.Fatal("保存自定义规则包后表单应清空")
+	}
+	st.SetLayer2Semantic(false)
+	if st.Cfg.EnableSemanticCheck {
+		t.Fatal("SetLayer2Semantic(false) 未生效")
+	}
+	st.SetGuardPresetOverride("relaxed")
+	if st.Cfg.GuardPresetOverride != "relaxed" {
+		t.Fatalf("SetGuardPresetOverride 未生效: %q", st.Cfg.GuardPresetOverride)
+	}
+	st.SetGuardPresetOverride("invalid")
+	if st.ErrorBanner == "" || st.Cfg.GuardPresetOverride != "relaxed" {
+		t.Fatalf("非法护栏档位应报错且保持原值: err=%q preset=%q", st.ErrorBanner, st.Cfg.GuardPresetOverride)
+	}
+}
+
+func TestFreeAskSelectionAndSaveWeakness(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+
+	st.LoadSampleMaterialAsync()
+	settle(st)
+
+	text := st.SourceEditor.Buffer.String()
+	needle := "TCP 建立连接"
+	idx := strings.Index(text, needle)
+	if idx < 0 {
+		t.Fatalf("原文中未找到选区片段: %q", text)
+	}
+	st.SourceEditor.Select(idx, idx+len(needle))
+	if got := st.SelectedEditorText(); got != needle {
+		t.Fatalf("SelectedEditorText = %q, want %q", got, needle)
+	}
+	st.FreeAskQuestion = "三次握手为什么需要三次而不是两次？"
+	st.FreeAskAsync()
+	settle(st)
+	reply := lastMessage(st)
+	if reply.Role != "tutor" || reply.Body == "" {
+		t.Fatalf("自由追问回复不符: %+v", reply)
+	}
+	before := len(st.Weaknesses)
+	st.SaveFreeAskWeaknessAsync()
+	settle(st)
+	if len(st.Weaknesses) != before+1 {
+		t.Fatalf("自由追问收进盲区失败: before=%d after=%d", before, len(st.Weaknesses))
+	}
+	if msg := lastMessage(st); !strings.Contains(msg.Title+msg.Body, "盲区") {
+		t.Fatalf("收进盲区反馈消息不符: %+v", msg)
+	}
+}
+
+func TestTextOnlyOpenAIImageImportShowsFriendlyError(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+
+	st.Cfg.ProviderMode = "openai"
+	st.Cfg.BaseURL = "http://127.0.0.1:1/v1"
+	st.Cfg.Model = "text-only-model"
+	st.Cfg.SupportsVision = "no"
+	st.SaveSettings()
+	if st.CurrentCapabilities().Vision {
+		t.Fatal("纯文本 OpenAI 配置的 Vision 应为 false")
+	}
+
+	imgPath := writeTestPNG(t, dir)
+	st.ImportFileAsync(imgPath)
+	settle(st)
+	if st.ErrorBanner == "" || !strings.Contains(st.ErrorBanner, "不支持") {
+		t.Fatalf("纯文本模型导入图片应给出清晰多模态提示，实际 ErrorBanner=%q", st.ErrorBanner)
+	}
+	if st.Busy {
+		t.Fatal("导入失败后 Busy 应为 false")
+	}
+	if len(st.Sources) != 0 {
+		t.Fatalf("纯文本模型导入图片不应保存资料，实际 %d", len(st.Sources))
+	}
+
+	st.ErrorBanner = ""
+	st.PasteClipboardImageAsync()
+	if !strings.Contains(st.ErrorBanner, "不支持") {
+		t.Fatalf("纯文本模型粘贴图片应立即提示不支持，实际 ErrorBanner=%q", st.ErrorBanner)
+	}
+}
+
+func TestMockProviderImageImport(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+
+	imgPath := writeTestPNG(t, dir)
+	st.ImportFileAsync(imgPath)
+	settle(st)
+	if st.ErrorBanner != "" {
+		t.Fatalf("Mock 导入图片失败: %s", st.ErrorBanner)
+	}
+	if len(st.Sources) != 1 {
+		t.Fatalf("导入图片后资料数 = %d, want 1", len(st.Sources))
+	}
+	if st.SourceImage == nil {
+		t.Fatal("导入图片后 SourceImage 应已解码")
+	}
+	if !strings.Contains(st.SourceImageInfo, "图片") {
+		t.Fatalf("SourceImageInfo = %q", st.SourceImageInfo)
+	}
+	if len(st.KnowledgePoints) < 2 {
+		t.Fatalf("图片素材抽取考点数 = %d, want >= 2", len(st.KnowledgePoints))
+	}
+}

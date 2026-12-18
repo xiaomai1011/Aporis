@@ -27,6 +27,7 @@ type Config struct {
 	SemanticProvider llm.Provider
 	AgentSpecPath    string
 	AgentSpec        string
+	StyleDirectives  string
 	NotesDir         string
 	GuardConfig      *guardrail.Config
 	Budget           hctx.Budget
@@ -103,14 +104,15 @@ func NewHarness(cfg Config) (*Harness, error) {
 	guard := guardrail.New(guardCfg, semantic)
 
 	tutor, err := pedagogy.NewTutor(pedagogy.TutorConfig{
-		Provider:      cfg.Provider,
-		Store:         h.store,
-		Assembler:     hctx.NewAssembler(),
-		Guard:         guard,
-		AgentSpec:     h.agentSpec,
-		NotesDir:      h.notesDir,
-		Budget:        cfg.Budget,
-		PassThreshold: cfg.PassThreshold,
+		Provider:        cfg.Provider,
+		Store:           h.store,
+		Assembler:       hctx.NewAssembler(),
+		Guard:           guard,
+		AgentSpec:       h.agentSpec,
+		StyleDirectives: cfg.StyleDirectives,
+		NotesDir:        h.notesDir,
+		Budget:          cfg.Budget,
+		PassThreshold:   cfg.PassThreshold,
 	})
 	if err != nil {
 		h.cleanupOwned()
@@ -318,6 +320,65 @@ func (h *Harness) ListWeaknessSubjects() ([]string, error) {
 // ListKnowledgePoints 转发知识点查询。
 func (h *Harness) ListKnowledgePoints(f memory.KPFilter) ([]memory.KnowledgePoint, error) {
 	return h.store.ListKnowledgePoints(f)
+}
+
+// ListSources 转发资料列表查询。
+func (h *Harness) ListSources(subject string) ([]memory.Source, error) {
+	return h.store.ListSources(subject)
+}
+
+// ListChunks 转发资料切片查询。
+func (h *Harness) ListChunks(sourceID string) ([]memory.Chunk, error) {
+	return h.store.ListChunks(sourceID)
+}
+
+// ListSessions 转发学习会话列表查询。
+func (h *Harness) ListSessions(subject string) ([]memory.Session, error) {
+	return h.store.ListSessions(subject)
+}
+
+// ToggleKnowledgePointEnabled 启用或停用指定知识点。
+func (h *Harness) ToggleKnowledgePointEnabled(kpID string, enabled bool) error {
+	kp, err := h.store.GetKnowledgePoint(kpID)
+	if err != nil {
+		return err
+	}
+	kp.Enabled = enabled
+	_, err = h.store.SaveKnowledgePoint(kp)
+	return err
+}
+
+// AddManualKnowledgePoint 手动新增考点并附带 2 条基础 Rubric，便于立即开测。
+func (h *Harness) AddManualKnowledgePoint(sourceID, subject, title, summary, locator string) (memory.KnowledgePoint, error) {
+	sourceID, title = strings.TrimSpace(sourceID), strings.TrimSpace(title)
+	if sourceID == "" || title == "" {
+		return memory.KnowledgePoint{}, errors.New("手动新增考点需要资料 ID 与标题")
+	}
+	src, err := h.store.GetSource(sourceID)
+	if err != nil {
+		return memory.KnowledgePoint{}, err
+	}
+	subject = strings.TrimSpace(subject)
+	if subject == "" {
+		subject = strings.TrimSpace(src.Subject)
+	}
+	if subject == "" {
+		subject = knowledge.DefaultSubject
+	}
+	kp, err := h.store.SaveKnowledgePoint(memory.KnowledgePoint{
+		SourceID: sourceID, Subject: subject, Title: title, Summary: strings.TrimSpace(summary),
+		SourceLocator: strings.TrimSpace(locator), Status: memory.StatusUntested, Enabled: true,
+	})
+	if err != nil {
+		return kp, err
+	}
+	if err := h.store.ReplaceRubricItems(kp.ID, []memory.RubricItem{
+		{Seq: 1, Criterion: fmt.Sprintf("准确说明「%s」的核心要点", title), Weight: 1.0, MustHit: true},
+		{Seq: 2, Criterion: "结合原文或示例说明关键细节或应用", Weight: 1.0, MustHit: false},
+	}); err != nil {
+		return kp, err
+	}
+	return kp, nil
 }
 
 // RecentTraces 返回最近 limit 条透视记录（按时间正序）；limit <= 0 返回全部已保存记录。

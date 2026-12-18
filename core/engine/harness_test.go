@@ -298,3 +298,95 @@ func TestHarnessValidationAndStoreOwnership(t *testing.T) {
 		t.Fatal("缺失 AgentSpecPath 应返回错误")
 	}
 }
+
+func TestHarnessStyleDirectivesAndManualKnowledgePoint(t *testing.T) {
+	const style = "采用费曼反问风格：要求学习者用大白话讲透概念。"
+	var sysPrompts []string
+	handler := func(ctx context.Context, req llm.Request) (llm.Response, error) {
+		sys := ""
+		for _, m := range req.Messages {
+			if m.Role == llm.RoleSystem {
+				sys += m.TextContent()
+			}
+		}
+		sysPrompts = append(sysPrompts, sys)
+		if strings.Contains(sys, "客观评分员") {
+			return llm.Response{Content: `{"items":[{"seq":1,"hit":true,"evidence":"e1"},{"seq":2,"hit":true,"evidence":"e2"}],"feedback":"ok"}`}, nil
+		}
+		return llm.Response{Content: harnessQuestion}, nil
+	}
+	h, err := NewHarness(Config{
+		Provider:        &llm.MockProvider{Handler: handler},
+		StyleDirectives: style,
+		PassThreshold:   0.80,
+	})
+	if err != nil {
+		t.Fatalf("NewHarness: %v", err)
+	}
+	defer h.Close()
+	ctx := context.Background()
+
+	src, err := h.Store().SaveSource(memory.Source{Title: "手写资料", SourceType: "text", Subject: "操作系统"})
+	if err != nil {
+		t.Fatalf("SaveSource: %v", err)
+	}
+	kp, err := h.AddManualKnowledgePoint(src.ID, "", "进程与线程的区别", "进程是资源分配单位，线程是调度单位。", "L1")
+	if err != nil {
+		t.Fatalf("AddManualKnowledgePoint: %v", err)
+	}
+	if kp.Subject != "操作系统" || !kp.Enabled || kp.Status != memory.StatusUntested {
+		t.Fatalf("手动考点字段不符: %+v", kp)
+	}
+	rubrics, err := h.Store().ListRubricItems(kp.ID)
+	if err != nil || len(rubrics) != 2 || !rubrics[0].MustHit {
+		t.Fatalf("默认 Rubric 不符: %+v err=%v", rubrics, err)
+	}
+
+	sess, err := h.StartStudySession(src.ID, "手写学习")
+	if err != nil {
+		t.Fatalf("StartStudySession: %v", err)
+	}
+	if _, err := h.AskQuestion(ctx, pedagogy.AskQuestionRequest{SessionID: sess.ID, KPID: kp.ID}); err != nil {
+		t.Fatalf("AskQuestion: %v", err)
+	}
+	if len(sysPrompts) == 0 || !strings.Contains(sysPrompts[0], style) || !strings.Contains(sysPrompts[0], "单步聚焦追问纪律") {
+		t.Fatalf("StyleDirectives 未注入系统指令: %v", sysPrompts)
+	}
+
+	res, err := h.SubmitAnswer(ctx, pedagogy.SubmitAnswerRequest{
+		SessionID: sess.ID, KPID: kp.ID, Answer: "进程负责分配资源，线程负责调度执行。", HintLevelUsed: 0,
+	})
+	if err != nil {
+		t.Fatalf("SubmitAnswer: %v", err)
+	}
+	if !res.Verdict.Passed || res.Outcome.NewStatus != memory.StatusMastered {
+		t.Fatalf("手动考点无法直接开测通过: %+v", res)
+	}
+
+	if err := h.ToggleKnowledgePointEnabled(kp.ID, false); err != nil {
+		t.Fatalf("ToggleKnowledgePointEnabled: %v", err)
+	}
+	got, err := h.Store().GetKnowledgePoint(kp.ID)
+	if err != nil || got.Enabled {
+		t.Fatalf("停用未生效: %+v err=%v", got, err)
+	}
+	enabled, err := h.ListKnowledgePoints(memory.KPFilter{SourceID: src.ID, OnlyEnabled: true})
+	if err != nil || len(enabled) != 0 {
+		t.Fatalf("停用后仍出现在启用列表: %d err=%v", len(enabled), err)
+	}
+	if err := h.ToggleKnowledgePointEnabled("missing-kp", true); err == nil {
+		t.Fatal("不存在的知识点应报错")
+	}
+	sources, err := h.ListSources("操作系统")
+	if err != nil || len(sources) != 1 {
+		t.Fatalf("ListSources: %d err=%v", len(sources), err)
+	}
+	chunks, err := h.ListChunks(src.ID)
+	if err != nil || len(chunks) != 0 {
+		t.Fatalf("ListChunks: %d err=%v", len(chunks), err)
+	}
+	sessions, err := h.ListSessions("操作系统")
+	if err != nil || len(sessions) != 1 {
+		t.Fatalf("ListSessions: %d err=%v", len(sessions), err)
+	}
+}
