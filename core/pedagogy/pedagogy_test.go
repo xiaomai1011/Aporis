@@ -710,6 +710,50 @@ func TestAskQuestionParsesJSONCheckItemsAndPersists(t *testing.T) {
 	}
 }
 
+func TestAskQuestionRewritesRejectedClozeOnce(t *testing.T) {
+	badJSON := `{"question_type":"recall","question":"1956 年，（ ？ ）。","check_items":[{"seq":1,"ask":"会议名称","expected":"达特茅斯会议","must_hit":true}]}`
+	goodJSON := `{"question_type":"recall","question":"1. 1956 年，人工智能诞生标志性的研讨会举办于（ ？ ，学院名称）。","check_items":[{"seq":1,"ask":"研讨会举办地","expected":"达特茅斯学院","must_hit":true}]}`
+	f := setup(t, llm.MockReply{Content: badJSON}, llm.MockReply{Content: goodJSON})
+	res, err := f.tutor.AskQuestion(context.Background(), AskQuestionRequest{SessionID: f.sessionID, KPID: f.kpID})
+	if err != nil {
+		t.Fatalf("AskQuestion: %v", err)
+	}
+	wantQuestion := "1. 1956 年，人工智能诞生标志性的研讨会举办于（ ？ ，学院名称）。"
+	if res.Question != wantQuestion {
+		t.Fatalf("expected rewritten question %q, got %q", wantQuestion, res.Question)
+	}
+	if len(res.CheckItems) != 1 || res.CheckItems[0].Expected != "达特茅斯学院" {
+		t.Fatalf("expected rewritten check items, got %+v", res.CheckItems)
+	}
+	plugins := strings.Join(res.Trace.Plugins, ",")
+	if !strings.Contains(plugins, "question_guard") || !strings.Contains(plugins, "question_rewrite") {
+		t.Fatalf("expected question_guard and question_rewrite plugins, got %v", res.Trace.Plugins)
+	}
+	calls := f.mock.Calls()
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 model calls (generate + rewrite), got %d", len(calls))
+	}
+	if calls[1].ResponseFormat == nil || calls[1].ResponseFormat.Type != "json_object" {
+		t.Fatalf("expected rewrite in json_object mode, got %+v", calls[1].ResponseFormat)
+	}
+	var rewriteUser string
+	for i := len(calls[1].Messages) - 1; i >= 0; i-- {
+		if calls[1].Messages[i].Role == llm.RoleUser {
+			rewriteUser = calls[1].Messages[i].TextContent()
+			break
+		}
+	}
+	for _, want := range []string{"ambiguous_cloze", "重写硬规则", "question_type"} {
+		if !strings.Contains(rewriteUser, want) {
+			t.Fatalf("rewrite prompt missing %q: %s", want, rewriteUser)
+		}
+	}
+	events := eventTypes(t, f.store, f.sessionID)
+	if events["question_rewrite"] != 1 || events["ask_question"] != 1 {
+		t.Fatalf("unexpected events: %v", events)
+	}
+}
+
 func TestSubmitAnswerUsesCheckItemsAndRetryKeepsPassedSeqs(t *testing.T) {
 	firstGrade := `{"items":[{"seq":1,"criterion":"达特茅斯学院","status":"hit","hit":true,"credit":1.0,"evidence":"答对举办地"},{"seq":2,"criterion":"1956年","status":"miss","hit":false,"credit":0.0,"evidence":"未答年份"}],"feedback":"你答对了举办地，再想想首次举办年份。"}`
 	secondGrade := `{"items":[{"seq":2,"criterion":"1956年","status":"hit","hit":true,"credit":1.0,"evidence":"答对年份"}],"feedback":"补答正确。"}`

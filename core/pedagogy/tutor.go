@@ -689,6 +689,30 @@ func parseGeneratedQuestion(raw string) (qType, question string, items []Questio
 	return t, q, normalizeCheckItems(payload.CheckItems)
 }
 
+func questionGuardInput(qType, question string, items []QuestionCheckItem) guardrail.QuestionCheckInput {
+	specs := make([]guardrail.QuestionItemSpec, 0, len(items))
+	for _, it := range items {
+		specs = append(specs, guardrail.QuestionItemSpec{
+			Seq: it.Seq, Ask: it.Ask, Expected: it.Expected, MustHit: it.MustHit,
+		})
+	}
+	return guardrail.QuestionCheckInput{Question: question, QuestionType: qType, CheckItems: specs}
+}
+
+func buildQuestionRewritePrompt(violations []guardrail.Violation) string {
+	var b strings.Builder
+	b.WriteString("上一次生成的题目未通过题目质量护栏，请按以下违规原因重写为合规的单个 JSON 对象，不要输出任何额外解释：\n违规项：\n")
+	for _, v := range violations {
+		fmt.Fprintf(&b, "- [%s] %s\n", v.Rule, v.Detail)
+	}
+	b.WriteString("重写硬规则：\n" +
+		"1. 只输出 JSON：{\"question_type\":\"recall|concept\",\"question\":\"...\",\"check_items\":[{\"seq\":1,\"ask\":\"公开维度名（不含答案）\",\"expected\":\"隐藏参考答案\",\"must_hit\":true}]}。\n" +
+		"2. 仅当答案是 2–10 字简短专有名词/术语/人名/地点/年份/数值时用 recall 填空；每句保留完整语境，只在关键短词处挖 1–2 个带类型提示的短空（如「（ ？ ，测试名称）」「（ ？ ，学院名称）」），严禁悬空整句挖空（如「1956 年，（ ？ ）。」）或把长句目的/原因塞进填空槽，空白槽位数必须与 check_items 严格一一对应。\n" +
+		"3. 目的、原因、原理、机制、事件经过、对比差异等长答案一律用 concept 干净编号短答（1–2 个清晰小问，如「1. 1950 年图灵测试的核心目的是什么？\n2. 1956 年达特茅斯会议为什么被视为人工智能诞生的标志？」）。\n" +
+		"4. ask 公开维度名绝不泄露 expected 答案；check_items 最多 4 条；严禁 AI 规范串台词（标注页码/出处、待核实、作答要求、【简答题】等）与 ASCII 下划线 ___。")
+	return b.String()
+}
+
 func (t *Tutor) chat(ctx context.Context, msgs []llm.Message, temp float64, jsonMode bool) (string, error) {
 	req := llm.Request{Messages: msgs, Temperature: &temp}
 	if jsonMode {
@@ -844,9 +868,22 @@ func (t *Tutor) AskQuestion(ctx context.Context, req AskQuestionRequest) (AskQue
 		"2. 原理/机制/算法/对比类 → question_type=\"concept\"：直接发问，用 1–2 句干净直问列出 1–3 个明确原子子点；check_items 严格一一对应这些子点。\n" +
 		"3. 100% 所问即所判：每条 check_item 必须严格 1 对 1 对应 question 中明确提问或挖空的原子点；严禁在 check_items 里偷塞题干没问到的点（题干没问举办地，就绝不能出现举办地条目）。\n" +
 		"4. ask 是公开考察维度名，绝不含答案；expected 是隐藏参考答案。严禁在 ask 里泄露答案，严禁编造原文切片未提及的事实。\n" +
-		"5. 严禁任何废话开场（如「咱们把目光放到…」）、公文模板（「【简答题】」「作答要求 1/2/3」）、ASCII 下划线 ___。"
+		"5. 严禁任何废话开场（如「咱们把目光放到…」）、公文模板（「【简答题】」「作答要求 1/2/3」）、ASCII 下划线 ___。\n" +
+		"出题质量标准（教育测量学 ETS/Haladyna + SuperMemo 20 Rules + Anki Cloze 硬规则）：\n" +
+		"1. 仅当考点核心是简短专有名词/术语/人名/地点/年份/数值（每空答案 2–10 字）时，才用 question_type=\"recall\" 编号填空；每条填空句必须保留完整语境，只在关键短词处挖 1–2 个带类型提示的短空（如「（ ？ ，测试名称）」「（ ？ ，学院名称）」），绝不允许整句挖空或把长段目的/原因塞进填空！\n" +
+		"2. 凡是涉及目的、原因、原理、机制、事件经过、对比差异（答案通常超过 10 字），一律优先使用 question_type=\"concept\" 干净利落的编号短答题（直接问 1–2 个清晰小问，如「1. 1950 年图灵测试的核心目的是什么？\n2. 1956 年达特茅斯会议为什么被视为人工智能诞生的标志？」）。\n" +
+		"3. 严禁把「短词填空」和「整句留白」混成「1956 年，（ ？ ）。」这种残缺句；每条 check_items 最多 4 条。\n" +
+		"反例（禁止）：\n" +
+		"- 反例 1：`1956 年，（ ？ ）。`（悬空整句挖空，只剩 5 字残缺年代，学习者无法判断要填什么）\n" +
+		"- 反例 2：`该测试的目的是判断（ ？ ）。`（把长句目的/解释硬塞进填空槽）\n" +
+		"正例 1（短词填空，带类型提示 + 完整语境）：\n" +
+		"`1. 1956 年，人工智能诞生标志性的研讨会举办于（ ？ ，学院名称）。\n2. 1950 年，图灵提出了用于判断机器智能的（ ？ ，测试名称）。`\n" +
+		"对应 check_items：{\"seq\":1,\"ask\":\"研讨会举办地\",\"expected\":\"达特茅斯学院\",\"must_hit\":true} 与 {\"seq\":2,\"ask\":\"测试名称\",\"expected\":\"图灵测试\",\"must_hit\":true}。\n" +
+		"正例 2（两个清晰编号短答）：\n" +
+		"`1. 1950 年图灵测试的核心目的是什么？\n2. 1956 年达特茅斯会议为什么被视为人工智能诞生的标志？`\n" +
+		"对应 question_type=\"concept\"，check_items 逐条对应这两个小问。"
 	ac, err := t.assembleKP(kp, chunks, weak, nil, userTurn, kp.Title,
-		"你是出题导师。你是一名专业、亲切、直切重点的一对一学科老师。根据知识点类型自动选择题型（recall 编号填空快问 / concept 聚焦短答），只输出 JSON 对象：{\"question_type\":\"recall|concept\",\"question\":\"...\",\"check_items\":[{\"seq\":1,\"ask\":\"公开维度名（不含答案）\",\"expected\":\"隐藏参考答案\",\"must_hit\":true}]}。check_items 必须与题干明确提问或挖空的原子点严格 1 对 1 对应，严禁塞入题干没问到的点，ask 绝不泄露答案，严禁编造原文切片未提及的事实。严禁任何废话开场（「咱们把目光放到…」）、公文模板（「【简答题】」「作答要求 1/2/3」）、ASCII 下划线 ___，严禁把 AI 自身规范（标注页码/出处、标注待核实、禁止推测）转嫁给学习者，严禁叫学生翻第几页照抄。")
+		"你是出题导师。你是一名专业、亲切、直切重点的一对一学科老师。根据知识点类型自动选择题型（recall 编号填空快问 / concept 聚焦短答），只输出 JSON 对象：{\"question_type\":\"recall|concept\",\"question\":\"...\",\"check_items\":[{\"seq\":1,\"ask\":\"公开维度名（不含答案）\",\"expected\":\"隐藏参考答案\",\"must_hit\":true}]}。check_items 必须与题干明确提问或挖空的原子点严格 1 对 1 对应，严禁塞入题干没问到的点，ask 绝不泄露答案，严禁编造原文切片未提及的事实。严禁任何废话开场（「咱们把目光放到…」）、公文模板（「【简答题】」「作答要求 1/2/3」）、ASCII 下划线 ___，严禁把 AI 自身规范（标注页码/出处、标注待核实、禁止推测）转嫁给学习者，严禁叫学生翻第几页照抄。题型硬规则：填空仅限 2–10 字短词并保留完整语境与类型提示（如「（ ？ ，学院名称）」），严禁悬空整句挖空（如「1956 年，（ ？ ）。」）；目的/原因/机制/事件经过等长答案必须用 concept 编号短答（1–2 个清晰小问）；check_items 最多 4 条。")
 	if err != nil {
 		return AskQuestionResult{}, err
 	}
@@ -871,6 +908,33 @@ func (t *Tutor) AskQuestion(ctx context.Context, req AskQuestionRequest) (AskQue
 	question = sanitizeMarkdownBlanks(strings.TrimSpace(question))
 	if question == "" {
 		return AskQuestionResult{}, errors.New("模型返回的考察题为空")
+	}
+	if len(checkItems) > 0 {
+		plugins = append(plugins, "question_guard")
+		qCheck := guardrail.ValidateQuestion(questionGuardInput(qType, question, checkItems))
+		if !qCheck.Allowed {
+			rewritePrompt := buildQuestionRewritePrompt(qCheck.Violations)
+			rewriteMsgs := make([]llm.Message, 0, len(ac.Messages)+2)
+			rewriteMsgs = append(rewriteMsgs, ac.Messages...)
+			rewriteMsgs = append(rewriteMsgs, llm.AssistantMessage(content), llm.UserMessage(rewritePrompt))
+			if rewrittenRaw, rerr := t.chat(ctx, rewriteMsgs, 0.2, true); rerr == nil {
+				rType, rQuestion, rItems := parseGeneratedQuestion(rewrittenRaw)
+				rQuestion = sanitizeMarkdownBlanks(strings.TrimSpace(rQuestion))
+				if rQuestion != "" {
+					rCheck := guardrail.ValidateQuestion(questionGuardInput(rType, rQuestion, rItems))
+					if rCheck.Allowed || len(rCheck.Violations) < len(qCheck.Violations) {
+						qType, question, checkItems = rType, rQuestion, rItems
+						plugins = append(plugins, "question_rewrite")
+						if err := t.appendEvent(req.SessionID, kp.ID, "question_rewrite", map[string]any{
+							"initial_violations": qCheck.Violations, "final_violations": rCheck.Violations,
+							"accepted": true,
+						}); err != nil {
+							return AskQuestionResult{}, err
+						}
+					}
+				}
+			}
+		}
 	}
 	if err := t.appendEvent(req.SessionID, kp.ID, "ask_question", map[string]any{
 		"question": question, "question_type": qType, "check_items": checkItems, "chunks": ac.SelectedChunkIDs,
