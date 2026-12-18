@@ -1,10 +1,11 @@
-// Aporis 桌面端（MyGo Native UI）主壳：左侧导航 + 五大板块。
+// Aporis 桌面端（MyGo Native UI）主壳：单一可折叠左栏 + 右侧内容区。
 package main
 
 import (
 	"fmt"
 	"log"
 	"strconv"
+	"strings"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -13,13 +14,23 @@ import (
 	"github.com/xiaomai1011/pedagogy-harness/core/memory"
 )
 
-// sidebarWidth 是左侧导航栏的固定宽度（DIP）。
-const sidebarWidth = 212
+const (
+	// sidebarWidth 是展开态左栏的固定宽度（DIP）。
+	sidebarWidth = 248
+	// sidebarRailWidth 是收起态窄图标栏的固定宽度（DIP）。
+	sidebarRailWidth = 48
+)
+
+// sidebarCollapsed 是左栏的收起状态：true 时只渲染 48 DIP 窄图标栏。
+// 它是视图自有的 UI 状态，不进入 AppState（controller.go 不允许改动）。
+var sidebarCollapsed bool
 
 // navItem 是侧栏的一个板块入口。
 type navItem struct {
 	tab   string
 	label string
+	// short 是收起态窄栏里显示的单字。
+	short string
 	// count 大于 0 时在右侧显示数字徽标；warn 用警示色显示。
 	count int
 	warn  bool
@@ -45,10 +56,10 @@ func main() {
 
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:     fmt.Sprintf("%s — %s", engine.BrandName, engine.AppTagline),
-			Width:     1360,
-			Height:    840,
-			MinWidth:  1080,
-			MinHeight: 680,
+			Width:     1440,
+			Height:    880,
+			MinWidth:  1100,
+			MinHeight: 700,
 			Content:   ui.View(st.view),
 		})
 		// 回填窗口引用（供文件对话框与后台任务的界面刷新使用），并绑定关闭事件释放资源。
@@ -87,87 +98,335 @@ func (s *AppState) view(c *ui.Context) {
 		s.ImportFileAsync(files[0])
 	}
 	root.Children(func() {
-		s.viewSidebar(c, t)
+		if sidebarCollapsed {
+			s.viewSidebarRail(c, t)
+		} else {
+			s.viewSidebar(c, t)
+		}
+		// 左栏与内容区之间只留一条 1px 竖线，不套任何卡片边框。
 		ui.Box(c).Width(1).FillHeight().Background(t.Border).Shrink(0)
 		s.viewContent(c, t)
 	})
 }
 
-// viewSidebar 渲染左侧导航栏：品牌区、五大板块入口与底部状态卡。
-func (s *AppState) viewSidebar(c *ui.Context, t *ui.Theme) {
+// sidebarNavItems 返回四个板块入口及其轻徽标计数。
+func (s *AppState) sidebarNavItems() []navItem {
 	activeWeaknesses := 0
 	for _, w := range s.Weaknesses {
 		if w.Status == memory.WeaknessActive {
 			activeWeaknesses++
 		}
 	}
-	items := []navItem{
-		{tab: TabWorkbench, label: "学习工作台"},
-		{tab: TabWeakness, label: "盲区中心", count: activeWeaknesses, warn: true},
-		{tab: TabQuickRef, label: "知识点速查", count: len(s.QuickRefCards)},
-		{tab: TabPlugins, label: "插件与自定义"},
-		{tab: TabSettings, label: "设置与 agent.md"},
+	return []navItem{
+		{tab: TabWorkbench, label: "学习工作台", short: "学"},
+		{tab: TabWeakness, label: "盲区中心", short: "盲", count: activeWeaknesses, warn: true},
+		{tab: TabQuickRef, label: "知识点速查", short: "查", count: len(s.QuickRefCards)},
+		{tab: TabPlugins, label: "插件与自定义", short: "插"},
 	}
+}
 
-	ui.Column(c).Width(sidebarWidth).Shrink(0).FillHeight().Padding(14, 12).Gap(4).
-		Background(t.Surface).Children(func() {
-		// 品牌区
-		ui.Column(c).FillWidth().Gap(2).Padding(4, 6, 12, 6).Children(func() {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Box(c).Size(10, 10).Radius(5).Background(t.Accent).Shrink(0)
-				ui.Text(c, engine.BrandName).Bold().FontSize(20)
-			})
-			ui.Text(c, engine.AppTagline).FontSize(11).TextColor(t.TextMuted)
-			ui.Text(c, "v"+engine.AppVersion).FontSize(11).TextColor(t.TextMuted)
-		})
+// viewSidebarRail 渲染收起态的 48 DIP 窄图标栏：展开、导入、四个单字页签、主题与设置。
+func (s *AppState) viewSidebarRail(c *ui.Context, t *ui.Theme) {
+	ui.Column(c).Width(sidebarRailWidth).Shrink(0).FillHeight().Padding(8, 0).Gap(4).
+		AlignItems(ui.Center).Background(t.Surface).Children(func() {
+		ui.Box(c).Height(6).Shrink(0)
+		if s.ghostButton(c, t, "»", "展开侧栏", 32, false).Clicked() {
+			sidebarCollapsed = false
+		}
+		if s.ghostButton(c, t, "+", "导入资料", 32, false).Disabled(s.Busy).Clicked() {
+			s.OpenImportFileDialog()
+		}
+		ui.Box(c).FillWidth().Height(1).Background(t.Border).Shrink(0)
 
-		// 五大板块
-		for _, it := range items {
-			active := s.ActiveTab == it.tab
-			row := ui.Row(c).Key("nav:"+it.tab).FillWidth().Height(36).Padding(0, 8).Gap(8).
-				AlignItems(ui.Center).Radius(6).Cursor(ui.CursorPointer).
-				OnClick(func() { s.switchTab(it.tab) })
-			switch {
-			case active:
-				row.Background(t.Accent.Alpha(0.14))
-			case row.Hovered():
-				row.Background(t.SurfaceHover)
+		for _, it := range s.sidebarNavItems() {
+			if s.ghostButton(c, t, it.short, it.label, 32, s.ActiveTab == it.tab).Clicked() {
+				s.switchTab(it.tab)
 			}
-			row.Children(func() {
-				bar := ui.Box(c).Width(3).Height(18).Radius(1.5).Shrink(0)
-				if active {
-					bar.Background(t.Accent)
-				}
-				label := ui.Text(c, it.label).FontSize(13).Grow(1).SingleLine()
-				if active {
-					label.Bold()
-				}
-				if it.count > 0 {
-					color := t.TextMuted
-					if it.warn {
-						color = t.Warning
-					}
-					ui.Badge(c, strconv.Itoa(it.count)).Background(color.Alpha(0.16)).TextColor(color)
-				}
-			})
 		}
 
 		ui.Spacer(c)
 
-		// 底部状态卡
-		ui.Column(c).FillWidth().Padding(10).Gap(6).Radius(t.Radius).
-			Background(t.Background).Border(1, t.Border).Children(func() {
-			ui.Text(c, providerLabel(s.Cfg.ProviderMode)).FontSize(12).Bold().SingleLine()
-			ui.Text(c, "教学风格："+s.ActiveRulePack().Name).FontSize(11).TextColor(t.TextMuted).SingleLine()
-			modeLabel := "切换到深色"
-			if s.Cfg.DarkMode {
-				modeLabel = "切换到浅色"
+		modeLabel := "浅"
+		if s.Cfg.DarkMode {
+			modeLabel = "深"
+		}
+		if s.ghostButton(c, t, modeLabel, "切换明暗主题", 32, false).Clicked() {
+			s.Cfg.DarkMode = !s.Cfg.DarkMode
+		}
+		if s.ghostButton(c, t, "设", "设置", 32, s.ActiveTab == TabSettings).Clicked() {
+			s.switchTab(TabSettings)
+		}
+	})
+}
+
+// viewSidebar 渲染展开态左栏：品牌顶栏、板块导航、资料与考点树、极简底栏。
+func (s *AppState) viewSidebar(c *ui.Context, t *ui.Theme) {
+	ui.Column(c).Width(sidebarWidth).Shrink(0).FillHeight().
+		Background(t.Surface).Children(func() {
+		// 1. 顶栏
+		ui.Row(c).FillWidth().Height(44).Padding(0, 10).Gap(8).Shrink(0).
+			AlignItems(ui.Center).Children(func() {
+			ui.Box(c).Size(7, 7).Radius(3.5).Background(t.Accent).Shrink(0)
+			ui.Text(c, engine.BrandName).Bold().FontSize(15).Grow(1).SingleLine()
+			if s.ghostButton(c, t, "+", "导入资料", 26, false).Disabled(s.Busy).Clicked() {
+				s.OpenImportFileDialog()
 			}
-			if ui.Button(c, modeLabel).FillWidth().Clicked() {
-				s.Cfg.DarkMode = !s.Cfg.DarkMode
+			if s.ghostButton(c, t, "«", "收起侧栏", 26, false).Clicked() {
+				sidebarCollapsed = true
+			}
+		})
+
+		// 2. 顶部四项轻量无框导航
+		ui.Column(c).FillWidth().Padding(6, 8).Gap(1).Shrink(0).Children(func() {
+			for _, it := range s.sidebarNavItems() {
+				s.sidebarNavRow(c, t, it)
+			}
+		})
+
+		// 3. 1px 细横线
+		ui.Box(c).FillWidth().Height(1).Background(t.Border).Shrink(0)
+
+		// 4. 资料与考点树
+		s.sidebarMaterialTree(c, t)
+
+		// 5. 底部极简底栏
+		s.sidebarFooter(c, t)
+	})
+}
+
+// sidebarNavRow 渲染一条无框导航项：悬停浅底、选中按下底 + 粗体。
+func (s *AppState) sidebarNavRow(c *ui.Context, t *ui.Theme, it navItem) {
+	active := s.ActiveTab == it.tab
+	row := ui.Row(c).Key("nav:"+it.tab).FillWidth().Height(32).Padding(0, 8).Gap(8).
+		AlignItems(ui.Center).Radius(7).Cursor(ui.CursorPointer).
+		OnClick(func() { s.switchTab(it.tab) })
+	switch {
+	case active:
+		row.Background(t.SurfacePressed)
+	case row.Hovered():
+		row.Background(t.SurfaceHover)
+	}
+	row.Children(func() {
+		label := ui.Text(c, it.label).FontSize(13).Grow(1).SingleLine()
+		if active {
+			label.Bold()
+		}
+		if it.count > 0 {
+			color := t.TextMuted
+			if it.warn {
+				color = t.Warning
+			}
+			ui.Text(c, strconv.Itoa(it.count)).FontSize(11).TextColor(color).SingleLine()
+		}
+	})
+}
+
+// sidebarMaterialTree 渲染「学习资料」区块：区块头动作、资料单行、选中资料下的考点清单。
+func (s *AppState) sidebarMaterialTree(c *ui.Context, t *ui.Theme) {
+	hasSource := s.SelectedSourceID != ""
+
+	ui.Scroll(c).Grow(1).FillWidth().Padding(10, 8).Gap(2).Children(func() {
+		// 区块头
+		ui.Row(c).FillWidth().Height(24).Gap(2).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "学习资料").FontSize(11).Bold().TextColor(t.TextMuted).Grow(1).SingleLine()
+			if s.textButton(c, t, "截图", "从剪贴板导入截图", false).Disabled(s.Busy).Clicked() {
+				s.PasteClipboardImageAsync()
+			}
+			if s.textButton(c, t, "示例", "载入内置示例资料", false).Disabled(s.Busy).Clicked() {
+				s.LoadSampleMaterialAsync()
+			}
+			if s.textButton(c, t, "+考点", "手动新增考点", s.ShowAddKP).Disabled(!hasSource).Clicked() {
+				s.ShowAddKP = !s.ShowAddKP
+			}
+		})
+
+		if len(s.Sources) == 0 {
+			ui.Text(c, "还没有资料。点左上角 + 导入，或载入示例。").
+				FontSize(12).TextColor(t.TextMuted).Padding(8, 6)
+		}
+
+		for _, src := range s.Sources {
+			s.sidebarSourceRow(c, t, src)
+		}
+		if s.ShowAddKP {
+			s.sidebarAddKPForm(c, t)
+		}
+	})
+}
+
+// sidebarSourceRow 渲染一条紧凑资料单行；选中资料的正下方缩进列出它的考点清单。
+func (s *AppState) sidebarSourceRow(c *ui.Context, t *ui.Theme, src memory.Source) {
+	selected := src.ID == s.SelectedSourceID
+	row := ui.Row(c).Key("src:"+src.ID).FillWidth().Height(28).Padding(0, 8).Gap(8).
+		AlignItems(ui.Center).Radius(7).Cursor(ui.CursorPointer).
+		OnClick(func() {
+			s.SelectSource(src.ID)
+			s.ActiveTab = TabWorkbench
+		})
+	switch {
+	case selected:
+		row.Background(t.SurfacePressed)
+	case row.Hovered():
+		row.Background(t.SurfaceHover)
+	}
+	row.Children(func() {
+		ui.Text(c, aporisSourceTypeLabel(src.SourceType)).FontSize(10).
+			TextColor(t.TextMuted).Shrink(0).SingleLine()
+		title := ui.Text(c, src.Title).FontSize(13).Grow(1).SingleLine()
+		if selected {
+			title.Bold()
+		}
+	})
+
+	if !selected {
+		return
+	}
+	ui.Column(c).FillWidth().Padding(2, 0, 6, 10).Gap(1).Children(func() {
+		if len(s.KnowledgePoints) == 0 {
+			ui.Text(c, "这份资料还没有考点。").FontSize(11).TextColor(t.TextMuted).Padding(4, 8)
+		}
+		for _, kp := range s.KnowledgePoints {
+			s.sidebarKPRow(c, t, kp)
+		}
+	})
+}
+
+// sidebarKPRow 渲染一条无外框考点：状态圆点 + 标题、定位 + 状态短字 + 停用/启用。
+func (s *AppState) sidebarKPRow(c *ui.Context, t *ui.Theme, kp memory.KnowledgePoint) {
+	selected := kp.ID == s.SelectedKPID
+	statusColor := statusBadgeColor(t, kp.Status)
+
+	item := ui.Row(c).Key("kp:" + kp.ID).FillWidth().Radius(6).
+		Cursor(ui.CursorPointer).OnClick(func() {
+		s.SelectKP(kp.ID)
+		s.ActiveTab = TabWorkbench
+	})
+	switch {
+	case selected:
+		item.Background(t.SurfacePressed)
+	case item.Hovered():
+		item.Background(t.SurfaceHover)
+	}
+	item.Children(func() {
+		// 选中态左侧 2px 强调色细条；未选中时用透明色占位，避免文字左右跳动。
+		bar := ui.Box(c).Width(2).FillHeight().Shrink(0)
+		if selected {
+			bar.Background(t.Accent)
+		}
+		ui.Column(c).Grow(1).FillWidth().Padding(6, 8).Gap(2).Children(func() {
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Start).Children(func() {
+				ui.Box(c).Height(18).Shrink(0).Justify(ui.Center).Children(func() {
+					ui.Box(c).Size(6, 6).Radius(3).Background(statusColor).Shrink(0)
+				})
+				title := ui.Text(c, kp.Title).FontSize(13).Grow(1).MaxLines(2)
+				if selected {
+					title.Bold()
+				}
+				if !kp.Enabled {
+					title.TextColor(t.TextMuted)
+				}
+			})
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+				locator := strings.TrimSpace(kp.SourceLocator)
+				if locator == "" {
+					locator = "未标注出处"
+				}
+				ui.Text(c, locator).FontSize(11).TextColor(t.TextMuted).
+					Grow(1).SingleLine()
+				ui.Text(c, s.StatusLabel(kp.Status)).FontSize(11).
+					TextColor(statusColor).Shrink(0).SingleLine()
+				toggleLabel := "停用"
+				if !kp.Enabled {
+					toggleLabel = "启用"
+				}
+				if s.textButton(c, t, toggleLabel, "切换该考点是否参与出题", false).Clicked() {
+					s.ToggleKPEnabled(kp.ID, !kp.Enabled)
+				}
+			})
+		})
+	})
+}
+
+// sidebarAddKPForm 渲染树底部的紧凑内联新增考点输入区。
+func (s *AppState) sidebarAddKPForm(c *ui.Context, t *ui.Theme) {
+	ui.Column(c).FillWidth().Padding(8, 6).Gap(6).Children(func() {
+		ui.Text(c, "新增考点").FontSize(11).Bold().TextColor(t.TextMuted)
+		ui.TextInput(c, &s.NewKPTitle).Placeholder("考点标题（必填）").FillWidth()
+		ui.TextInput(c, &s.NewKPSummary).Placeholder("一句话摘要（可选）").FillWidth()
+		ui.TextInput(c, &s.NewKPLocator).Placeholder("出处定位（如 第 3 节）").FillWidth()
+		ui.Row(c).FillWidth().Gap(6).Children(func() {
+			canAdd := !s.Busy && strings.TrimSpace(s.NewKPTitle) != ""
+			if ui.PrimaryButton(c, "确认").Grow(1).Disabled(!canAdd).Clicked() {
+				s.AddManualKP(s.NewKPTitle, s.NewKPSummary, s.NewKPLocator)
+			}
+			if ui.Button(c, "取消").Grow(1).Clicked() {
+				s.ShowAddKP = false
 			}
 		})
 	})
+}
+
+// sidebarFooter 渲染底部极简底栏：掌握摘要 + 明暗切换 + 设置入口。
+func (s *AppState) sidebarFooter(c *ui.Context, t *ui.Theme) {
+	mastered, _, _, total := s.KPProgress()
+	summary := providerLabel(s.Cfg.ProviderMode)
+	if total > 0 {
+		summary = fmt.Sprintf("掌握 %d/%d", mastered, total)
+	}
+	modeLabel := "浅色"
+	if s.Cfg.DarkMode {
+		modeLabel = "深色"
+	}
+
+	ui.Column(c).FillWidth().Shrink(0).Children(func() {
+		ui.Box(c).FillWidth().Height(1).Background(t.Border).Shrink(0)
+		ui.Row(c).FillWidth().Height(44).Padding(0, 10).Gap(2).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, summary).FontSize(11).TextColor(t.TextMuted).Grow(1).SingleLine()
+			if s.textButton(c, t, modeLabel, "切换明暗主题", false).Clicked() {
+				s.Cfg.DarkMode = !s.Cfg.DarkMode
+			}
+			if s.textButton(c, t, "设置", "设置与 agent.md", s.ActiveTab == TabSettings).Clicked() {
+				s.switchTab(TabSettings)
+			}
+		})
+	})
+}
+
+// ghostButton 是一个无框紧凑图标按钮：默认透明底，悬停浅底，按下/激活深底。
+// active 为 true 时常亮按下底并把字色提到正文色（用于当前页签）。
+func (s *AppState) ghostButton(c *ui.Context, t *ui.Theme, label, tooltip string, size float32, active bool) ui.Element {
+	btn := ui.ButtonBase(c).Label(label).Tooltip(tooltip).Size(size, size).Radius(6)
+	fg := t.TextMuted
+	switch {
+	case active, btn.Pressed():
+		btn.Background(t.SurfacePressed)
+		fg = t.Text
+	case btn.Hovered():
+		btn.Background(t.SurfaceHover)
+		fg = t.Text
+	}
+	btn.Children(func() {
+		ui.Text(c, label).FontSize(13).TextColor(fg).SingleLine()
+	})
+	return btn
+}
+
+// textButton 是一个紧凑无框的文字按钮：只占文字宽度，悬停浅底。
+func (s *AppState) textButton(c *ui.Context, t *ui.Theme, label, tooltip string, active bool) ui.Element {
+	btn := ui.ButtonBase(c).Label(label).Tooltip(tooltip).Padding(3, 6).Radius(5)
+	fg := t.TextMuted
+	switch {
+	case active, btn.Pressed():
+		btn.Background(t.SurfacePressed)
+		fg = t.Text
+	case btn.Hovered():
+		btn.Background(t.SurfaceHover)
+		fg = t.Text
+	}
+	btn.Children(func() {
+		ui.Text(c, label).FontSize(11).TextColor(fg).SingleLine()
+	})
+	return btn
 }
 
 // switchTab 切换板块；切入盲区中心与知识点速查时顺手刷新各自的数据。
@@ -228,10 +487,10 @@ func (s *AppState) viewContent(c *ui.Context, t *ui.Theme) {
 // viewBanner 渲染一条可关闭的通知条；没有通知时不创建任何元素，不占高度。
 func (s *AppState) viewBanner(c *ui.Context, t *ui.Theme, text string, color ui.Color, dismiss func()) {
 	ui.Column(c).FillWidth().Shrink(0).Background(color.Alpha(0.10)).Children(func() {
-		ui.Row(c).FillWidth().Padding(8, 14).Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Box(c).Size(8, 8).Radius(4).Background(color).Shrink(0)
-			ui.Text(c, text).FontSize(13).Grow(1)
-			if ui.Button(c, "关闭").Clicked() {
+		ui.Row(c).FillWidth().Padding(5, 14).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Box(c).Size(6, 6).Radius(3).Background(color).Shrink(0)
+			ui.Text(c, text).FontSize(12).Grow(1)
+			if s.textButton(c, t, "×", "关闭提示", false).Clicked() {
 				dismiss()
 			}
 		})
