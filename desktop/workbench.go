@@ -435,7 +435,7 @@ func (s *AppState) wbChatEmpty(c *ui.Context, t *ui.Theme) {
 		switch {
 		case len(s.Sources) == 0:
 			ui.Text(c, "把学习资料拖进来，开始闯关").Bold().FontSize(16)
-			ui.Text(c, "支持 Markdown / TXT / PDF / 代码与截图；导入后自动抽取考点、评分细则与速查卡。").
+			ui.Text(c, "支持 Markdown / TXT / PDF / Word (.docx) / 代码与截图；导入后自动抽取考点、评分细则与速查卡。").
 				FontSize(13).TextColor(t.TextMuted)
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 				if ui.PrimaryButton(c, "导入本地文件").Disabled(s.Busy).Clicked() {

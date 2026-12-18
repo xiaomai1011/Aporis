@@ -100,9 +100,27 @@ func (s *Store) SaveSource(src Source) (Source, error) {
 	return src, err
 }
 
-// DeleteSource 删除指定资料；依赖外键级联清理其 chunks 与 knowledge_points。
+// DeleteSource 在单个事务内删除指定资料及其速查卡、FTS5 索引、会话与事件；
+// 依赖外键级联清理 chunks、knowledge_points、rubric_items 与 weaknesses。
 func (s *Store) DeleteSource(id string) error {
-	res, err := s.db.Exec(`DELETE FROM sources WHERE id = ?`, id)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM quickref_fts WHERE card_id IN (SELECT id FROM quickref_cards WHERE source_id = ?)`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM quickref_cards WHERE source_id = ?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM events WHERE session_id IN (SELECT id FROM sessions WHERE source_id = ?) OR kp_id IN (SELECT id FROM knowledge_points WHERE source_id = ?)`, id, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE source_id = ?`, id); err != nil {
+		return err
+	}
+	res, err := tx.Exec(`DELETE FROM sources WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}
@@ -113,7 +131,7 @@ func (s *Store) DeleteSource(id string) error {
 	if n == 0 {
 		return notFound("资料", id)
 	}
-	return nil
+	return tx.Commit()
 }
 
 // GetSource 按 ID 读取资料。
@@ -239,9 +257,24 @@ func (s *Store) GetKnowledgePoint(id string) (KnowledgePoint, error) {
 	return kp, err
 }
 
-// DeleteKnowledgePoint 删除指定知识点；依赖外键级联清理其 rubric_items 与 weaknesses。
+// DeleteKnowledgePoint 在单个事务内删除指定知识点及其速查卡、FTS5 索引与事件；
+// 依赖外键级联清理 rubric_items 与 weaknesses。
 func (s *Store) DeleteKnowledgePoint(id string) error {
-	res, err := s.db.Exec(`DELETE FROM knowledge_points WHERE id = ?`, id)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM quickref_fts WHERE card_id IN (SELECT id FROM quickref_cards WHERE kp_id = ?)`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM quickref_cards WHERE kp_id = ?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM events WHERE kp_id = ?`, id); err != nil {
+		return err
+	}
+	res, err := tx.Exec(`DELETE FROM knowledge_points WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}
@@ -252,7 +285,7 @@ func (s *Store) DeleteKnowledgePoint(id string) error {
 	if n == 0 {
 		return notFound("知识点", id)
 	}
-	return nil
+	return tx.Commit()
 }
 
 // ListKnowledgePoints 按过滤条件列出知识点。

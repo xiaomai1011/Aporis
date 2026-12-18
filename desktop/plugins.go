@@ -11,6 +11,10 @@ import (
 	"github.com/xiaomai1011/pedagogy-harness/core/plugin"
 )
 
+// pluginsViewFilter 是「插件与自定义」板块顶部分段筛选的当前值：
+// "all"（默认，完整可滚总览）/ "capability"（仅外部能力插件与官方目录）/ "teaching"（仅规则包、护栏与自定义表单）。
+var pluginsViewFilter = "all"
+
 // viewPlugins 渲染「插件与自定义」板块（只读绑定 AppState，不改后端）。
 func (s *AppState) viewPlugins(c *ui.Context) {
 	t := c.Theme()
@@ -18,12 +22,40 @@ func (s *AppState) viewPlugins(c *ui.Context) {
 
 	ui.Scroll(c).Fill().Padding(20).Children(func() {
 		ui.Column(c).FillWidth().MaxWidth(1040).Gap(16).Children(func() {
+			s.pluginsFilterBar(c, t)
+			if pluginsViewFilter == "capability" {
+				s.pluginsCapabilitySection(c, t)
+				return
+			}
 			s.pluginsPacksSection(c, t, active)
+			if pluginsViewFilter == "all" {
+				s.pluginsCapabilitySection(c, t)
+			}
 			s.pluginsGuardSection(c, t, active)
 			s.pluginsCustomSection(c, t)
-			s.pluginsCapabilitySection(c, t)
 		})
 	})
+}
+
+// pluginsFilterBar 渲染顶部分段胶囊：总览 / 外部能力插件 / 教学风格与护栏。
+// 默认「教学与插件总览」保留完整可滚页面，并把外部能力插件提到首屏可见位置。
+func (s *AppState) pluginsFilterBar(c *ui.Context, t *ui.Theme) {
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
+		pluginsFilterChip(c, "教学与插件总览", "all")
+		pluginsFilterChip(c, fmt.Sprintf("外部能力插件 (%d)", len(s.CapabilityPlugins)), "capability")
+		pluginsFilterChip(c, "教学风格与护栏", "teaching")
+	})
+}
+
+// pluginsFilterChip 渲染单个分段胶囊；当前项以主按钮高亮且不重复触发。
+func pluginsFilterChip(c *ui.Context, label, value string) {
+	if pluginsViewFilter == value {
+		ui.PrimaryButton(c, label)
+		return
+	}
+	if ui.Button(c, label).Clicked() {
+		pluginsViewFilter = value
+	}
 }
 
 // ---------- 区块 1：官方教学风格与已加载规则包 ----------
@@ -62,7 +94,7 @@ func (s *AppState) pluginsPacksSection(c *ui.Context, t *ui.Theme, active plugin
 
 // pluginsPackCard 渲染单个规则包卡片；当前启用者以 Accent 边框高亮。
 func (s *AppState) pluginsPackCard(c *ui.Context, t *ui.Theme, pack plugin.RulePack, isActive bool) {
-	card := ui.Column(c).FillWidth().Padding(14).Gap(8).Radius(t.Radius).Background(t.Surface)
+	card := ui.Column(c).FillWidth().Padding(12).Gap(8).Radius(t.Radius).Background(t.Surface)
 	if isActive {
 		card = card.Border(1.5, t.Accent)
 	} else {

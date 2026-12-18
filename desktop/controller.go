@@ -1386,6 +1386,29 @@ func (s *AppState) selectSourceInternal(sourceID string, resetHint bool) {
 
 // ---------- 工作台 ----------
 
+// collectImportWarnings 合并导入与抽取阶段的告警并保持顺序去重。
+func collectImportWarnings(outcome engine.ImportOutcome) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(list []string) {
+		for _, w := range list {
+			w = strings.TrimSpace(w)
+			if w == "" || seen[w] {
+				continue
+			}
+			seen[w] = true
+			out = append(out, w)
+		}
+	}
+	if outcome.Ingest != nil {
+		add(outcome.Ingest.Warnings)
+	}
+	if outcome.Extraction != nil {
+		add(outcome.Extraction.Warnings)
+	}
+	return out
+}
+
 func (s *AppState) finishImportInWorker(h *engine.Harness, outcome engine.ImportOutcome, imageData []byte) {
 	source := outcome.Ingest.Source
 	if outcome.Extraction != nil {
@@ -1411,6 +1434,7 @@ func (s *AppState) finishImportInWorker(h *engine.Harness, outcome engine.Import
 		info = formatImageAssetInfo(outcome.Ingest.Image)
 	}
 	traces := h.RecentTraces(50)
+	warnings := collectImportWarnings(outcome)
 
 	s.postFinish(func() {
 		// 切换资料前先把上一份资料的当前对话流写入其会话缓存，避免串台。
@@ -1469,8 +1493,11 @@ func (s *AppState) finishImportInWorker(h *engine.Harness, outcome engine.Import
 		} else {
 			s.SelectedKPID = ""
 		}
-		s.Messages = []ChatMessage{s.newMessage("system", "资料已导入",
-			fmt.Sprintf("已导入《%s》：抽取 %d 个考点、%d 张速查卡。", source.Title, len(kps), cardCount), "导入")}
+		importBody := fmt.Sprintf("已导入《%s》：抽取 %d 个考点、%d 张速查卡。", source.Title, len(kps), cardCount)
+		if len(warnings) > 0 {
+			importBody += "\n⚠️ 解析提示：\n- " + strings.Join(warnings, "\n- ")
+		}
+		s.Messages = []ChatMessage{s.newMessage("system", "资料已导入", importBody, "导入")}
 		if s.ActiveSession != nil && s.ActiveSession.ID != "" {
 			if s.sessionMessages == nil {
 				s.sessionMessages = map[string][]ChatMessage{}
@@ -1481,7 +1508,11 @@ func (s *AppState) finishImportInWorker(h *engine.Harness, outcome engine.Import
 		}
 		s.Traces = traces
 		s.searchQuickRefInternal()
-		s.StatusBanner = fmt.Sprintf("已导入《%s》，共 %d 个考点。", source.Title, len(kps))
+		status := fmt.Sprintf("已导入《%s》，共 %d 个考点。", source.Title, len(kps))
+		if len(warnings) > 0 {
+			status += fmt.Sprintf("（含 %d 条解析提示）", len(warnings))
+		}
+		s.StatusBanner = status
 	})
 }
 
@@ -2525,6 +2556,7 @@ func (s *AppState) DeleteKnowledgePoint(kpID string) {
 		s.scrollToChunk(kp.ChunkID)
 	}
 	s.refreshWeaknessesInternal()
+	s.searchQuickRefInternal()
 	s.ErrorBanner = ""
 	s.StatusBanner = "已删除考点"
 }

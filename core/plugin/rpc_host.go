@@ -204,6 +204,7 @@ func (h *RPCHost) Call(ctx context.Context, manifest CapabilityManifest, method 
 	stderr := newCappedBuffer(stderrLimit)
 
 	cmd := exec.CommandContext(callCtx, cmdPath, manifest.Command[1:]...)
+	hideSubprocessWindow(cmd)
 	cmd.Dir = manifest.Dir
 	cmd.Stdin = bytes.NewReader(payload)
 	cmd.Stdout = stdout

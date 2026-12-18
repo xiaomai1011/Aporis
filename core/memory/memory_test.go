@@ -216,6 +216,146 @@ func TestDeleteKnowledgePointCascadeAndNotFound(t *testing.T) {
 	}
 }
 
+func TestDeleteSourceCascadesQuickRefSessionsEvents(t *testing.T) {
+	st := openTestStore(t)
+	srcA, err := st.SaveSource(Source{Title: "资料 A", Subject: "网络"})
+	if err != nil {
+		t.Fatalf("SaveSource A: %v", err)
+	}
+	srcB, err := st.SaveSource(Source{Title: "资料 B", Subject: "网络"})
+	if err != nil {
+		t.Fatalf("SaveSource B: %v", err)
+	}
+	kpA, _ := st.SaveKnowledgePoint(KnowledgePoint{SourceID: srcA.ID, Subject: "网络", Title: "TCP 握手", Enabled: true})
+	kpB, _ := st.SaveKnowledgePoint(KnowledgePoint{SourceID: srcB.ID, Subject: "网络", Title: "UDP", Enabled: true})
+
+	cardA, err := st.SaveQuickRefCard(QuickRefCard{SourceID: srcA.ID, KPID: kpA.ID, Subject: "网络", Title: "握手卡片", Summary: "三次握手 A"})
+	if err != nil {
+		t.Fatalf("SaveQuickRefCard A: %v", err)
+	}
+	cardB, err := st.SaveQuickRefCard(QuickRefCard{SourceID: srcB.ID, KPID: kpB.ID, Subject: "网络", Title: "保留卡片", Summary: "无连接 B"})
+	if err != nil {
+		t.Fatalf("SaveQuickRefCard B: %v", err)
+	}
+
+	sessA, err := st.CreateSession(Session{Subject: "网络", SourceID: srcA.ID, Title: "A 会话"})
+	if err != nil {
+		t.Fatalf("CreateSession A: %v", err)
+	}
+	sessB, err := st.CreateSession(Session{Subject: "网络", SourceID: srcB.ID, Title: "B 会话"})
+	if err != nil {
+		t.Fatalf("CreateSession B: %v", err)
+	}
+	if _, err := st.AppendEvent(Event{SessionID: sessA.ID, EventType: "ask_question"}); err != nil {
+		t.Fatalf("AppendEvent A-session: %v", err)
+	}
+	if _, err := st.AppendEvent(Event{KPID: kpA.ID, EventType: "grade"}); err != nil {
+		t.Fatalf("AppendEvent A-kp: %v", err)
+	}
+	evB, err := st.AppendEvent(Event{SessionID: sessB.ID, KPID: kpB.ID, EventType: "ask_question"})
+	if err != nil {
+		t.Fatalf("AppendEvent B: %v", err)
+	}
+
+	if err := st.DeleteSource(srcA.ID); err != nil {
+		t.Fatalf("DeleteSource A: %v", err)
+	}
+
+	if _, err := st.GetSource(srcA.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("资料 A 应已删除: %v", err)
+	}
+	if _, err := st.GetSource(srcB.ID); err != nil {
+		t.Fatalf("资料 B 不应受影响: %v", err)
+	}
+	if _, err := st.GetKnowledgePoint(kpA.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("资料 A 的考点应级联删除: %v", err)
+	}
+	if _, err := st.GetKnowledgePoint(kpB.ID); err != nil {
+		t.Fatalf("资料 B 的考点不应受影响: %v", err)
+	}
+	if _, err := st.GetQuickRefCard(cardA.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("资料 A 的速查卡应删除: %v", err)
+	}
+	if _, err := st.GetQuickRefCard(cardB.ID); err != nil {
+		t.Fatalf("资料 B 的速查卡不应受影响: %v", err)
+	}
+	var ftsA int
+	if err := st.db.QueryRow(`SELECT COUNT(1) FROM quickref_fts WHERE card_id = ?`, cardA.ID).Scan(&ftsA); err != nil || ftsA != 0 {
+		t.Fatalf("资料 A 的 FTS 索引应清空: count=%d err=%v", ftsA, err)
+	}
+	if res, err := st.SearchQuickRef("握手卡片", "", "", 10); err != nil || len(res) != 0 {
+		t.Fatalf("已删资料速查卡不应被检索到: %+v err=%v", res, err)
+	}
+	if res, err := st.SearchQuickRef("保留卡片", "", "", 10); err != nil || len(res) != 1 || res[0].ID != cardB.ID {
+		t.Fatalf("另一份资料速查卡应可检索: %+v err=%v", res, err)
+	}
+	if _, err := st.GetSession(sessA.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("资料 A 的会话应删除: %v", err)
+	}
+	if sessions, err := st.ListSessions(""); err != nil || len(sessions) != 1 || sessions[0].ID != sessB.ID {
+		t.Fatalf("会话列表应只剩资料 B: %+v err=%v", sessions, err)
+	}
+	if events, err := st.ListEvents(sessA.ID, 0); err != nil || len(events) != 0 {
+		t.Fatalf("资料 A 会话事件应清空: %+v err=%v", events, err)
+	}
+	allEvents, err := st.ListEvents("", 0)
+	if err != nil || len(allEvents) != 1 || allEvents[0].ID != evB.ID {
+		t.Fatalf("事件应只剩资料 B 的一条: %+v err=%v", allEvents, err)
+	}
+	if err := st.DeleteSource("missing-source"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("删除不存在资料应返回 ErrNoRows: %v", err)
+	}
+}
+
+func TestDeleteKnowledgePointCascadesQuickRefAndEvents(t *testing.T) {
+	st := openTestStore(t)
+	src, err := st.SaveSource(Source{Title: "数据库", Subject: "数据库"})
+	if err != nil {
+		t.Fatalf("SaveSource: %v", err)
+	}
+	kp1, _ := st.SaveKnowledgePoint(KnowledgePoint{SourceID: src.ID, Subject: "数据库", Title: "隔离级别", Enabled: true})
+	kp2, _ := st.SaveKnowledgePoint(KnowledgePoint{SourceID: src.ID, Subject: "数据库", Title: "索引", Enabled: true})
+	card1, err := st.SaveQuickRefCard(QuickRefCard{SourceID: src.ID, KPID: kp1.ID, Subject: "数据库", Title: "隔离级别速查", Summary: "脏读幻读"})
+	if err != nil {
+		t.Fatalf("SaveQuickRefCard kp1: %v", err)
+	}
+	card2, err := st.SaveQuickRefCard(QuickRefCard{SourceID: src.ID, KPID: kp2.ID, Subject: "数据库", Title: "索引速查", Summary: "B+ 树"})
+	if err != nil {
+		t.Fatalf("SaveQuickRefCard kp2: %v", err)
+	}
+	if _, err := st.AppendEvent(Event{KPID: kp1.ID, EventType: "grade"}); err != nil {
+		t.Fatalf("AppendEvent kp1: %v", err)
+	}
+	keepEv, err := st.AppendEvent(Event{KPID: kp2.ID, EventType: "grade"})
+	if err != nil {
+		t.Fatalf("AppendEvent kp2: %v", err)
+	}
+
+	if err := st.DeleteKnowledgePoint(kp1.ID); err != nil {
+		t.Fatalf("DeleteKnowledgePoint kp1: %v", err)
+	}
+	if _, err := st.GetQuickRefCard(card1.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("考点 1 的速查卡应删除: %v", err)
+	}
+	var ftsCount int
+	if err := st.db.QueryRow(`SELECT COUNT(1) FROM quickref_fts WHERE card_id = ?`, card1.ID).Scan(&ftsCount); err != nil || ftsCount != 0 {
+		t.Fatalf("考点 1 的 FTS 索引应清空: count=%d err=%v", ftsCount, err)
+	}
+	if res, err := st.SearchQuickRef("隔离级别速查", "", "", 10); err != nil || len(res) != 0 {
+		t.Fatalf("已删考点的速查卡不应被检索到: %+v err=%v", res, err)
+	}
+	if _, err := st.GetQuickRefCard(card2.ID); err != nil {
+		t.Fatalf("另一考点的速查卡不应受影响: %v", err)
+	}
+	events, err := st.ListEvents("", 0)
+	if err != nil || len(events) != 1 || events[0].ID != keepEv.ID {
+		t.Fatalf("事件应只剩另一考点的一条: %+v err=%v", events, err)
+	}
+	if err := st.DeleteKnowledgePoint("missing-kp"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("删除不存在考点应返回 ErrNoRows: %v", err)
+	}
+}
+
 func TestWeaknessLifecycleAndMarkdownSync(t *testing.T) {
 	st := openTestStore(t)
 	baseDir := t.TempDir()

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,8 @@ import (
 
 	"github.com/xiaomai1011/pedagogy-harness/core/engine"
 	"github.com/xiaomai1011/pedagogy-harness/core/guardrail"
+	"github.com/xiaomai1011/pedagogy-harness/core/ingest"
+	"github.com/xiaomai1011/pedagogy-harness/core/knowledge"
 	"github.com/xiaomai1011/pedagogy-harness/core/memory"
 	"github.com/xiaomai1011/pedagogy-harness/core/pedagogy"
 )
@@ -1744,5 +1747,129 @@ func TestCapabilityPluginTrustGateAndPersistence(t *testing.T) {
 		if p.Manifest.ID == "demo-plugin" && (!p.Trusted || !p.Enabled || !p.CanExecute()) {
 			t.Fatalf("内存中插件状态未同步: %+v", p)
 		}
+	}
+}
+
+func TestDeleteSourceRefreshesQuickRefCards(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+
+	st.LoadSampleMaterialAsync()
+	settle(st)
+	sourceA := st.SelectedSourceID
+	cardIDsA := map[string]bool{}
+	for _, c := range st.QuickRefCards {
+		if c.SourceID == sourceA {
+			cardIDsA[c.ID] = true
+		}
+	}
+	if len(cardIDsA) == 0 {
+		t.Fatalf("资料 A 导入后应有速查卡: %+v", st.QuickRefCards)
+	}
+
+	st.importBytesAsync("第二份资料.md", []byte(secondMaterialMarkdown), "正在导入第二份资料…")
+	settle(st)
+	sourceB := st.SelectedSourceID
+	if sourceB == "" || sourceB == sourceA {
+		t.Fatalf("第二份资料未选中: A=%q B=%q", sourceA, sourceB)
+	}
+
+	st.DeleteSource(sourceA)
+	if st.ErrorBanner != "" {
+		t.Fatalf("DeleteSource 出错: %s", st.ErrorBanner)
+	}
+	for _, c := range st.QuickRefCards {
+		if cardIDsA[c.ID] || c.SourceID == sourceA {
+			t.Fatalf("删除资料后速查列表仍包含已删资料的卡片: %+v", c)
+		}
+	}
+}
+
+func TestCopiedOfficialPluginRunsOutsideRepoModule(t *testing.T) {
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("无法定位测试文件路径")
+	}
+	srcDir := filepath.Join(filepath.Dir(thisFile), "..", "plugins", "anki-tsv-exporter")
+	dir := t.TempDir()
+	dstDir := filepath.Join(dir, "plugins", "anki-tsv-exporter")
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	for _, name := range []string{"main.go", "plugin.yaml", "go.mod"} {
+		data, err := os.ReadFile(filepath.Join(srcDir, name))
+		if err != nil {
+			t.Fatalf("读取官方插件文件 %s 失败: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(dstDir, name), data, 0o644); err != nil {
+			t.Fatalf("写入临时插件文件 %s 失败: %v", name, err)
+		}
+	}
+
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+	st.RefreshCapabilityPlugins()
+	if _, ok := findCapabilityPlugin(st.CapabilityPlugins, "anki-tsv-exporter"); !ok {
+		t.Fatalf("未发现复制到仓库外的官方插件: %+v", st.CapabilityPlugins)
+	}
+	st.SetPluginTrustAndEnable("anki-tsv-exporter", true, true)
+	if st.ErrorBanner != "" {
+		t.Fatalf("SetPluginTrustAndEnable 出错: %s", st.ErrorBanner)
+	}
+	st.PingCapabilityPluginAsync("anki-tsv-exporter")
+	settle(st)
+	if st.ErrorBanner != "" {
+		t.Fatalf("仓库外复制插件探测失败: %s", st.ErrorBanner)
+	}
+	if !strings.Contains(st.PluginStatuses["anki-tsv-exporter"], "已连通") {
+		t.Fatalf("插件连通状态不符: %q", st.PluginStatuses["anki-tsv-exporter"])
+	}
+}
+
+func TestImportWarningsSurfacedInMessageAndBanner(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+
+	src, err := st.harness.Store().SaveSource(memory.Source{Title: "告警资料", SourceType: ingest.TypeText, Subject: "测试"})
+	if err != nil {
+		t.Fatalf("SaveSource: %v", err)
+	}
+	outcome := engine.ImportOutcome{
+		Ingest: &ingest.Result{Source: src, Warnings: []string{"警告一", "警告二"}},
+		Extraction: &knowledge.ExtractionResult{
+			Source:   src,
+			Warnings: []string{"警告二", "警告三"},
+		},
+	}
+	st.finishImportInWorker(st.harness, outcome, nil)
+	settle(st)
+	if st.ErrorBanner != "" {
+		t.Fatalf("导入完成不应报错: %s", st.ErrorBanner)
+	}
+	msg := lastMessage(st)
+	if msg.Title != "资料已导入" || !strings.Contains(msg.Body, "已导入《告警资料》") {
+		t.Fatalf("导入消息不符: %+v", msg)
+	}
+	for _, want := range []string{"⚠️ 解析提示：", "- 警告一", "- 警告二", "- 警告三"} {
+		if !strings.Contains(msg.Body, want) {
+			t.Fatalf("导入消息缺少解析提示 %q: %s", want, msg.Body)
+		}
+	}
+	if got := strings.Count(msg.Body, "警告二"); got != 1 {
+		t.Fatalf("重复告警应去重，警告二出现 %d 次: %s", got, msg.Body)
+	}
+	if !strings.Contains(st.StatusBanner, "（含 3 条解析提示）") {
+		t.Fatalf("StatusBanner 应附带解析提示计数: %q", st.StatusBanner)
 	}
 }
