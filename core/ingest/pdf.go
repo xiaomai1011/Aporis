@@ -11,7 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ledongthuc/pdf"
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
 // pdfPageStats 记录单页原始提取文本中的异常字符统计，用于识别特殊字体编码/防复制混淆页。

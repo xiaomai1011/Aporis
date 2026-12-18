@@ -1,6 +1,6 @@
 # Aporis 项目设计蓝图与实现演进
 
-> 本文档整理 Aporis（仓库名 `pedagogy-harness`）的原始设计蓝图，并对照当前仓库实现补充各阶段落地状态与实测驱动的演进决策。文中的能力描述均以仓库现有代码、协议与测试为准；更细的模块与接口契约见 [architecture.md](architecture.md)、[guardrail_and_eval.md](guardrail_and_eval.md)、[plugin_protocol.md](plugin_protocol.md) 与 [item_writing_guide.md](item_writing_guide.md)。
+> 本文档整理 Aporis（仓库名 `Aporis`）的原始设计蓝图，并对照当前仓库实现补充各阶段落地状态与实测驱动的演进决策。文中的能力描述均以仓库现有代码、协议与测试为准；更细的模块与接口契约见 [architecture.md](architecture.md)、[guardrail_and_eval.md](guardrail_and_eval.md)、[plugin_protocol.md](plugin_protocol.md) 与 [item_writing_guide.md](item_writing_guide.md)。
 
 ---
 
@@ -101,7 +101,7 @@
 内核与界面彻底解耦，所有核心业务逻辑位于无 UI 依赖的 `core/`，桌面端只做界面绑定：
 
 ```text
-pedagogy-harness/
+Aporis/
 ├── go.mod                        # Go + MyGo Native UI + 纯 Go SQLite (modernc.org/sqlite)
 ├── agent.md                      # 默认 Agent 行为规范（原文优先、按需联网、未核实不输出）
 ├── core/                         # 纯 Go 内核引擎（零 UI 依赖，可独立单测与 CLI 复用）
@@ -146,7 +146,7 @@ pedagogy-harness/
 初始蓝图在真实资料与真实交互的验证下做了以下关键调整，均已在当前代码中落地：
 
 1. **品牌确立为 Aporis — Local Learning Harness**
-   - 项目对外统一名称定为 Aporis，仓库名保留 `pedagogy-harness`；版本元信息集中于 `core/engine`。
+   - 项目对外统一名称与仓库名均为 Aporis；版本元信息集中于 `core/engine`。
 
 2. **工作台排版升级为 Lody 风格居中对话三栏布局**
    - 从「左考点 / 中原文 / 右问答」调整为更符合对话学习节奏的居中问答舞台 + 左栏资料与考点树 + 右栏原课件面板；

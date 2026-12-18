@@ -9,7 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/xiaomai1011/pedagogy-harness/core/llm"
+	"github.com/xiaomai1011/Aporis/core/llm"
 )
 
 // interactiveMockProvider 是离线可交互演示模型：

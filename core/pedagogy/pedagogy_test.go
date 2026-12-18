@@ -9,11 +9,11 @@ import (
 	"strings"
 	"testing"
 
-	hctx "github.com/xiaomai1011/pedagogy-harness/core/context"
-	"github.com/xiaomai1011/pedagogy-harness/core/grounding"
-	"github.com/xiaomai1011/pedagogy-harness/core/guardrail"
-	"github.com/xiaomai1011/pedagogy-harness/core/llm"
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	hctx "github.com/xiaomai1011/Aporis/core/context"
+	"github.com/xiaomai1011/Aporis/core/grounding"
+	"github.com/xiaomai1011/Aporis/core/guardrail"
+	"github.com/xiaomai1011/Aporis/core/llm"
+	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
 const allHitJSON = `{"items":[{"seq":1,"criterion":"指出气压随海拔升高而降低","hit":true,"evidence":"e1"},{"seq":2,"criterion":"说明沸点随之降低","hit":true,"evidence":"e2"}],"feedback":"回答完整"}`

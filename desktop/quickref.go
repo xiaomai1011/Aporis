@@ -7,7 +7,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
 // quickRefSubjectOptions 从当前速查卡集合中提取学科选项（去重排序），并保证当前筛选值可见。

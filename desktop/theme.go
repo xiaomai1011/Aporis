@@ -3,8 +3,8 @@ package main
 import (
 	"github.com/egoist/mygo/ui"
 
-	"github.com/xiaomai1011/pedagogy-harness/core/ingest"
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	"github.com/xiaomai1011/Aporis/core/ingest"
+	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
 // aporisTheme 返回 Aporis 桌面端的主题。

@@ -17,7 +17,7 @@ const (
 	// AppTagline 是品牌副标题。
 	AppTagline = "Local Learning Harness"
 	// AppName 是应用与 CLI 的共享名称。
-	AppName = "pedagogy-harness"
+	AppName = "aporis"
 	// AppVersion 是当前阶段版本号。
 	AppVersion = "0.7.0-mvp"
 	// DefaultAgentSpecPath 是默认 Agent 行为规范文件路径。

@@ -1,11 +1,11 @@
 package pedagogy
 
 import (
-	hctx "github.com/xiaomai1011/pedagogy-harness/core/context"
-	"github.com/xiaomai1011/pedagogy-harness/core/grounding"
-	"github.com/xiaomai1011/pedagogy-harness/core/guardrail"
-	"github.com/xiaomai1011/pedagogy-harness/core/llm"
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	hctx "github.com/xiaomai1011/Aporis/core/context"
+	"github.com/xiaomai1011/Aporis/core/grounding"
+	"github.com/xiaomai1011/Aporis/core/guardrail"
+	"github.com/xiaomai1011/Aporis/core/llm"
+	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
 // TutorConfig 配置教学编排器。

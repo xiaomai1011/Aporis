@@ -11,8 +11,8 @@ import (
 
 	"github.com/egoist/mygo"
 
-	"github.com/xiaomai1011/pedagogy-harness/core/engine"
-	"github.com/xiaomai1011/pedagogy-harness/core/plugin"
+	"github.com/xiaomai1011/Aporis/core/engine"
+	"github.com/xiaomai1011/Aporis/core/plugin"
 )
 
 const (

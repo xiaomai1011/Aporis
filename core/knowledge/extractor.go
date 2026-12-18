@@ -9,10 +9,10 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/xiaomai1011/pedagogy-harness/core/grounding"
-	"github.com/xiaomai1011/pedagogy-harness/core/ingest"
-	"github.com/xiaomai1011/pedagogy-harness/core/llm"
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	"github.com/xiaomai1011/Aporis/core/grounding"
+	"github.com/xiaomai1011/Aporis/core/ingest"
+	"github.com/xiaomai1011/Aporis/core/llm"
+	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
 const imageLocator = "图片素材"

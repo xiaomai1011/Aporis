@@ -7,5 +7,5 @@ kind: memory_sync
 command: ["go", "run", "."]
 permissions: ["local_http"]
 timeout_seconds: 10
-homepage: https://github.com/xiaomai1011/pedagogy-harness
+homepage: https://github.com/xiaomai1011/Aporis
 builtin: true

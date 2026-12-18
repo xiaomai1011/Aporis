@@ -10,7 +10,7 @@ import (
 
 	"golang.org/x/image/webp"
 
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
 func sniffImageMIME(data []byte) (string, bool) {

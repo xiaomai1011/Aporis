@@ -8,7 +8,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/xiaomai1011/pedagogy-harness/core/llm"
+	"github.com/xiaomai1011/Aporis/core/llm"
 )
 
 const (

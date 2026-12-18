@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
 // SearchResult 是一条经联网检索获得的可追溯参考条目。

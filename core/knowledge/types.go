@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/xiaomai1011/pedagogy-harness/core/grounding"
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	"github.com/xiaomai1011/Aporis/core/grounding"
+	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
 // 抽取默认参数。

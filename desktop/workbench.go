@@ -11,9 +11,9 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
 
-	"github.com/xiaomai1011/pedagogy-harness/core/engine"
-	"github.com/xiaomai1011/pedagogy-harness/core/ingest"
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	"github.com/xiaomai1011/Aporis/core/engine"
+	"github.com/xiaomai1011/Aporis/core/ingest"
+	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
 // 工作台自有的视图状态：它们只属于界面，不进入 AppState（controller.go 不允许改动）。

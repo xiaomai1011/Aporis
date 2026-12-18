@@ -1,4 +1,4 @@
-// pedagogy-harness 桌面端「插件与自定义」板块：
+// Aporis 桌面端「插件与自定义」板块：
 // 官方教学风格与已加载规则包、双层护栏实时调控、自定义教学风格规则包表单。
 package main
 
@@ -8,7 +8,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"github.com/xiaomai1011/pedagogy-harness/core/plugin"
+	"github.com/xiaomai1011/Aporis/core/plugin"
 )
 
 // pluginsViewFilter 是「插件与自定义」板块顶部分段筛选的当前值：

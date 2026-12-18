@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/xiaomai1011/pedagogy-harness/core/guardrail"
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	"github.com/xiaomai1011/Aporis/core/guardrail"
+	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
 // EvalRubricItem 是评测集中可 JSON 序列化的评分细则条目。

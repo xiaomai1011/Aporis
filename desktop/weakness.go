@@ -7,7 +7,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
 // weaknessGroup 是按会话（SessionID）聚合的一组盲区，保持后端返回的先后顺序。

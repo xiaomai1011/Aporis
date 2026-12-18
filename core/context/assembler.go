@@ -7,8 +7,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/xiaomai1011/pedagogy-harness/core/llm"
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	"github.com/xiaomai1011/Aporis/core/llm"
+	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
 // ChunkScorer 为原文切片召回打分，分数越高越优先。

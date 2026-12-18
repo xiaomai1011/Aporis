@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/xiaomai1011/pedagogy-harness/core/llm"
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	"github.com/xiaomai1011/Aporis/core/llm"
+	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
 func testRubrics() []memory.RubricItem {

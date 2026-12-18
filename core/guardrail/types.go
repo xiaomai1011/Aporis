@@ -1,6 +1,6 @@
 package guardrail
 
-import "github.com/xiaomai1011/pedagogy-harness/core/memory"
+import "github.com/xiaomai1011/Aporis/core/memory"
 
 // Action 描述护栏执行后的最终处理动作。
 type Action string

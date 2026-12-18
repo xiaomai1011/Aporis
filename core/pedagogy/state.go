@@ -3,8 +3,8 @@ package pedagogy
 import (
 	"fmt"
 
-	"github.com/xiaomai1011/pedagogy-harness/core/guardrail"
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	"github.com/xiaomai1011/Aporis/core/guardrail"
+	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
 // MasteryOutcome 是严格掌握状态机的确定性裁决结果。

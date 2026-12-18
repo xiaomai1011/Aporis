@@ -8,7 +8,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
 const docxDocumentPath = "word/document.xml"

@@ -21,16 +21,16 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
 
-	hctx "github.com/xiaomai1011/pedagogy-harness/core/context"
-	"github.com/xiaomai1011/pedagogy-harness/core/engine"
-	"github.com/xiaomai1011/pedagogy-harness/core/grounding"
-	"github.com/xiaomai1011/pedagogy-harness/core/guardrail"
-	"github.com/xiaomai1011/pedagogy-harness/core/ingest"
-	"github.com/xiaomai1011/pedagogy-harness/core/knowledge"
-	"github.com/xiaomai1011/pedagogy-harness/core/llm"
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
-	"github.com/xiaomai1011/pedagogy-harness/core/pedagogy"
-	"github.com/xiaomai1011/pedagogy-harness/core/plugin"
+	hctx "github.com/xiaomai1011/Aporis/core/context"
+	"github.com/xiaomai1011/Aporis/core/engine"
+	"github.com/xiaomai1011/Aporis/core/grounding"
+	"github.com/xiaomai1011/Aporis/core/guardrail"
+	"github.com/xiaomai1011/Aporis/core/ingest"
+	"github.com/xiaomai1011/Aporis/core/knowledge"
+	"github.com/xiaomai1011/Aporis/core/llm"
+	"github.com/xiaomai1011/Aporis/core/memory"
+	"github.com/xiaomai1011/Aporis/core/pedagogy"
+	"github.com/xiaomai1011/Aporis/core/plugin"
 )
 
 // 五大板块导航常量。

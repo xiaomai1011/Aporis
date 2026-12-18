@@ -78,7 +78,7 @@ kind: exporter
 command: ["go", "run", "."]
 permissions: ["write_notes"]
 timeout_seconds: 10
-homepage: https://github.com/xiaomai1011/pedagogy-harness
+homepage: https://github.com/xiaomai1011/Aporis
 builtin: true
 ```
 

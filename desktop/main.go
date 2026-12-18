@@ -10,8 +10,8 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
-	"github.com/xiaomai1011/pedagogy-harness/core/engine"
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	"github.com/xiaomai1011/Aporis/core/engine"
+	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
 const (

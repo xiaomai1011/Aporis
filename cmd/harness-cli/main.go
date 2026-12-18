@@ -1,4 +1,4 @@
-// harness-cli 是 pedagogy-harness 的命令行自检与评测入口。
+// harness-cli 是 Aporis 的命令行自检与评测入口。
 package main
 
 import (
@@ -12,7 +12,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/xiaomai1011/pedagogy-harness/core/engine"
+	"github.com/xiaomai1011/Aporis/core/engine"
 )
 
 func main() {

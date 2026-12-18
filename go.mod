@@ -1,4 +1,4 @@
-module github.com/xiaomai1011/pedagogy-harness
+module github.com/xiaomai1011/Aporis
 
 go 1.27.4
 

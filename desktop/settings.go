@@ -1,4 +1,4 @@
-// pedagogy-harness 桌面端「设置与 agent.md」板块：
+// Aporis 桌面端「设置与 agent.md」板块：
 // 模型与 API 配置（多模态优先推荐）、本地数据与外观设置、agent.md 行为规范编辑器。
 package main
 

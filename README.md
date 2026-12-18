@@ -1,6 +1,6 @@
 # Aporis — Local Learning Harness
 
-Aporis 是一个本地可自定义的学习 Harness，仓库名为 `pedagogy-harness`：把资料导入、原文溯源、出题与客观评分、分级提示、盲区复盘、知识点速查与自定义插件规则收敛在一个本机桌面程序里。
+Aporis 是一个本地可自定义的学习 Harness，仓库名为 `Aporis`：把资料导入、原文溯源、出题与客观评分、分级提示、盲区复盘、知识点速查与自定义插件规则收敛在一个本机桌面程序里。
 
 - **纯 Go + MyGo Native UI**：零 CGO、零浏览器、零外挂服务，编译为单个 `.exe` 开箱即用。
 - **数据默认留在本机**：SQLite + FTS5 本地记忆库、本地 Markdown 笔记，模型 API Key 存放在系统凭据服务而非配置文件。
@@ -49,10 +49,10 @@ go run ./desktop
 
 # 编译产物
 go build -o bin/harness-cli.exe ./cmd/harness-cli
-go build -o bin/pedagogy-harness.exe ./desktop
+go build -o bin/Aporis.exe ./desktop
 
 # Windows GUI 编译（隐藏控制台黑框）
-go build -ldflags "-H=windowsgui" -o bin/pedagogy-harness.exe ./desktop
+go build -ldflags "-H=windowsgui" -o bin/Aporis.exe ./desktop
 ```
 
 质量检查：

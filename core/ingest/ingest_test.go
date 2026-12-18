@@ -18,7 +18,7 @@ import (
 	"unicode"
 
 	"github.com/ledongthuc/pdf"
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
 func TestIngestMarkdown_BreadcrumbsAndFence(t *testing.T) {

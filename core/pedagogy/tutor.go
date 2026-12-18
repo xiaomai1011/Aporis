@@ -10,12 +10,12 @@ import (
 	"time"
 	"unicode/utf8"
 
-	hctx "github.com/xiaomai1011/pedagogy-harness/core/context"
-	"github.com/xiaomai1011/pedagogy-harness/core/grounding"
-	"github.com/xiaomai1011/pedagogy-harness/core/guardrail"
-	"github.com/xiaomai1011/pedagogy-harness/core/knowledge"
-	"github.com/xiaomai1011/pedagogy-harness/core/llm"
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	hctx "github.com/xiaomai1011/Aporis/core/context"
+	"github.com/xiaomai1011/Aporis/core/grounding"
+	"github.com/xiaomai1011/Aporis/core/guardrail"
+	"github.com/xiaomai1011/Aporis/core/knowledge"
+	"github.com/xiaomai1011/Aporis/core/llm"
+	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
 const singleStepDiscipline = "你是一名严格遵守「单步聚焦追问纪律」的学习教练：每次只推进一个最小认知步骤，只问一个聚焦问题或只给一级提示，绝不一口气讲透答案、绝不直接给出完整答案或完整代码。所有提问与提示必须紧扣提供的原文内容。"

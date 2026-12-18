@@ -5,7 +5,7 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
+	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
 const defaultPassThreshold = 0.80

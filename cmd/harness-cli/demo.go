@@ -10,13 +10,13 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/xiaomai1011/pedagogy-harness/core/engine"
-	"github.com/xiaomai1011/pedagogy-harness/core/guardrail"
-	"github.com/xiaomai1011/pedagogy-harness/core/ingest"
-	"github.com/xiaomai1011/pedagogy-harness/core/knowledge"
-	"github.com/xiaomai1011/pedagogy-harness/core/llm"
-	"github.com/xiaomai1011/pedagogy-harness/core/memory"
-	"github.com/xiaomai1011/pedagogy-harness/core/pedagogy"
+	"github.com/xiaomai1011/Aporis/core/engine"
+	"github.com/xiaomai1011/Aporis/core/guardrail"
+	"github.com/xiaomai1011/Aporis/core/ingest"
+	"github.com/xiaomai1011/Aporis/core/knowledge"
+	"github.com/xiaomai1011/Aporis/core/llm"
+	"github.com/xiaomai1011/Aporis/core/memory"
+	"github.com/xiaomai1011/Aporis/core/pedagogy"
 )
 
 const demoMarkdown = `# 计算机网络基础
@@ -138,7 +138,7 @@ func runDemo(args []string, stdout, stderr io.Writer) int {
 	dir := strings.TrimSpace(*notesDir)
 	cleanup := func() {}
 	if dir == "" {
-		tmp, err := os.MkdirTemp("", "pedagogy-harness-demo-*")
+		tmp, err := os.MkdirTemp("", "aporis-demo-*")
 		if err != nil {
 			fmt.Fprintf(stderr, "创建演示临时目录失败：%v\n", err)
 			return 1
