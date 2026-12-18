@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"image"
 	"image/png"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -58,7 +61,7 @@ func TestConfigDefaultsRoundTripAndNoAPIKey(t *testing.T) {
 	if cfg.BaseURL != "https://api.openai.com/v1" {
 		t.Fatalf("默认 BaseURL = %q", cfg.BaseURL)
 	}
-	if cfg.Model != "gpt-4o" || cfg.SupportsVision != "auto" {
+	if cfg.Model != "gpt-4o" || cfg.SupportsVision != "yes" {
 		t.Fatalf("默认模型配置不符: %+v", cfg)
 	}
 	if cfg.NotesDir != filepath.Join(dir, "notes") || cfg.DBPath != filepath.Join(dir, "aporis.db") {
@@ -507,5 +510,78 @@ func TestMockProviderImageImport(t *testing.T) {
 	}
 	if len(st.KnowledgePoints) < 2 {
 		t.Fatalf("图片素材抽取考点数 = %d, want >= 2", len(st.KnowledgePoints))
+	}
+}
+
+func TestOpenAIModelsAutoFetchAndSelectModel(t *testing.T) {
+	var gotPath, gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"id":"gateway-small"},{"id":"Qwen4-Max"}]}`)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	secrets := newMemorySecretStore()
+	_ = secrets.Set(apiKeySecretKey, "sk-test")
+
+	cfg := DefaultAppConfig(dir)
+	cfg.ProviderMode = "openai"
+	cfg.BaseURL = srv.URL + "/v1"
+	cfg.Model = "gpt-4o"
+	if err := SaveAppConfig(dir, cfg); err != nil {
+		t.Fatalf("SaveAppConfig: %v", err)
+	}
+
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: secrets})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+	st.WaitIdle()
+	st.DrainPending()
+
+	if gotPath != "/v1/models" {
+		t.Fatalf("启动时应自动请求 /v1/models，实际 %q", gotPath)
+	}
+	if gotAuth != "Bearer sk-test" {
+		t.Fatalf("Authorization = %q", gotAuth)
+	}
+	if st.ModelsLoading {
+		t.Fatal("拉取完成后 ModelsLoading 应为 false")
+	}
+	if strings.Join(st.AvailableModels, ",") != "Qwen4-Max,gateway-small" {
+		t.Fatalf("AvailableModels = %v", st.AvailableModels)
+	}
+	if !strings.Contains(st.ModelsStatus, "已自动读取 2 个模型") {
+		t.Fatalf("ModelsStatus = %q", st.ModelsStatus)
+	}
+	if st.Cfg.Model != "Qwen4-Max" {
+		t.Fatalf("默认模型不在列表时应自动切换到首选模型，实际 %q", st.Cfg.Model)
+	}
+	loaded, err := LoadAppConfig(dir)
+	if err != nil || loaded.Model != "Qwen4-Max" {
+		t.Fatalf("自动切换模型应持久化: %+v, %v", loaded, err)
+	}
+
+	st.SelectModel("gateway-small")
+	if st.Cfg.Model != "gateway-small" {
+		t.Fatalf("SelectModel 未更新 Cfg.Model: %q", st.Cfg.Model)
+	}
+	if st.StatusBanner != "已切换模型：gateway-small" {
+		t.Fatalf("StatusBanner = %q", st.StatusBanner)
+	}
+	loaded, _ = LoadAppConfig(dir)
+	if loaded.Model != "gateway-small" {
+		t.Fatalf("SelectModel 应持久化配置，实际 %q", loaded.Model)
+	}
+
+	// Mock 模式无需远程拉取。
+	st.Cfg.ProviderMode = "mock"
+	st.FetchModelsAsync()
+	if st.ModelsStatus != "离线 Mock 模式无需拉取远程模型" {
+		t.Fatalf("Mock 模式 ModelsStatus = %q", st.ModelsStatus)
 	}
 }

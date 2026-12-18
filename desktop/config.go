@@ -23,7 +23,7 @@ const (
 	defaultOpenAIBaseURL = "https://api.openai.com/v1"
 	defaultOllamaBaseURL = "http://127.0.0.1:11434/v1"
 	defaultModel         = "gpt-4o"
-	defaultVisionMode    = "auto"
+	defaultVisionMode    = "yes"
 	defaultPackID        = "ladder"
 )
 

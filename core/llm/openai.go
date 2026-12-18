@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 )
@@ -42,9 +43,10 @@ type Config struct {
 
 // OpenAIClient 适配 OpenAI 兼容 API（含 Ollama /v1 接口）。
 type OpenAIClient struct {
-	provider   ProviderKind
-	endpoint   string
-	apiKey     string
+	provider       ProviderKind
+	endpoint       string
+	modelsEndpoint string
+	apiKey         string
 	model      string
 	vision     *bool
 	extra      map[string]string
@@ -98,6 +100,13 @@ func NewOpenAIClient(cfg Config) (*OpenAIClient, error) {
 	if !strings.HasSuffix(endpoint, "/chat/completions") {
 		endpoint += "/chat/completions"
 	}
+	modelsEndpoint := base
+	if strings.HasSuffix(modelsEndpoint, "/chat/completions") {
+		modelsEndpoint = strings.TrimSuffix(modelsEndpoint, "/chat/completions")
+	}
+	if !strings.HasSuffix(modelsEndpoint, "/models") {
+		modelsEndpoint += "/models"
+	}
 
 	timeout := cfg.Timeout
 	if timeout <= 0 {
@@ -124,17 +133,92 @@ func NewOpenAIClient(cfg Config) (*OpenAIClient, error) {
 		extra[k] = v
 	}
 	return &OpenAIClient{
-		provider:   provider,
-		endpoint:   endpoint,
-		apiKey:     strings.TrimSpace(cfg.APIKey),
-		model:      strings.TrimSpace(cfg.Model),
-		vision:     vision,
-		extra:      extra,
-		httpClient: client,
+		provider:       provider,
+		endpoint:       endpoint,
+		modelsEndpoint: modelsEndpoint,
+		apiKey:         strings.TrimSpace(cfg.APIKey),
+		model:          strings.TrimSpace(cfg.Model),
+		vision:         vision,
+		extra:          extra,
+		httpClient:     client,
 	}, nil
 }
 
 func (c *OpenAIClient) Name() string { return string(c.provider) }
+
+// FetchModels 根据配置拉取 OpenAI 兼容模型列表（同时兼容 Ollama 的 models 字段）。
+func FetchModels(ctx context.Context, cfg Config) ([]string, error) {
+	c, err := NewOpenAIClient(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return c.ListModels(ctx)
+}
+
+// ListModels 发送 GET <base>/models 并返回去重、按字典序排序后的模型 ID 列表。
+func (c *OpenAIClient) ListModels(ctx context.Context) ([]string, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.modelsEndpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	if c.apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	for k, v := range c.extra {
+		httpReq.Header.Set(k, v)
+	}
+	resp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("请求模型列表失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return nil, c.apiErrorFromBody(resp.StatusCode, raw)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("读取模型列表失败: %w", err)
+	}
+	var payload struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+		Models []struct {
+			Name string `json:"name"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, fmt.Errorf("解析模型列表失败: %w", err)
+	}
+	seen := make(map[string]struct{}, len(payload.Data)+len(payload.Models))
+	out := make([]string, 0, len(payload.Data)+len(payload.Models))
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	for _, m := range payload.Data {
+		add(m.ID)
+	}
+	for _, m := range payload.Models {
+		add(m.Name)
+	}
+	sort.Strings(out)
+	return out, nil
+}
 
 func (c *OpenAIClient) visionEnabled(model string) bool {
 	if c.vision != nil {

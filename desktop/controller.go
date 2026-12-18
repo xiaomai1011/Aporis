@@ -88,6 +88,9 @@ type AppState struct {
 	APIKeySaved     bool
 	AgentSpecDraft  string
 	AgentSpecStatus string
+	AvailableModels []string
+	ModelsLoading   bool
+	ModelsStatus    string
 
 	// 自定义规则包表单
 	CustomPackName       string
@@ -196,6 +199,9 @@ func NewAppState(opts StateOptions) (*AppState, error) {
 		return nil, err
 	}
 	st.RefreshAll()
+	if st.Cfg.ProviderMode == "openai" || st.Cfg.ProviderMode == "ollama" {
+		st.FetchModelsAsync()
+	}
 	return st, nil
 }
 
@@ -449,6 +455,109 @@ func (s *AppState) saveConfig() bool {
 		return false
 	}
 	return true
+}
+
+// pickPreferredModel 从可用模型列表中优先挑选常见多模态/旗舰模型。
+func pickPreferredModel(models []string) string {
+	keywords := []string{
+		"qwen4-max", "doubao-seed", "glm-5", "gemini",
+		"gpt-4o", "claude", "deepseek-v4.1", "minimax-m4",
+	}
+	for _, kw := range keywords {
+		for _, m := range models {
+			if strings.Contains(strings.ToLower(m), kw) {
+				return m
+			}
+		}
+	}
+	if len(models) > 0 {
+		return models[0]
+	}
+	return ""
+}
+
+func (s *AppState) effectiveAPIKey() string {
+	if key := strings.TrimSpace(s.APIKeyInput); key != "" {
+		return key
+	}
+	key, err := s.secrets.Get(apiKeySecretKey)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(key)
+}
+
+// FetchModelsAsync 后台拉取 OpenAI 兼容模型列表，并在当前模型不可用时自动切换。
+func (s *AppState) FetchModelsAsync() {
+	mode := strings.TrimSpace(s.Cfg.ProviderMode)
+	if mode == "mock" || mode == "" {
+		s.ModelsStatus = "离线 Mock 模式无需拉取远程模型"
+		return
+	}
+	if mode != "openai" && mode != "ollama" {
+		return
+	}
+	kind := llm.ProviderOpenAI
+	if mode == "ollama" {
+		kind = llm.ProviderOllama
+	}
+	cfg := llm.Config{
+		Provider: kind,
+		BaseURL:  strings.TrimSpace(s.Cfg.BaseURL),
+		APIKey:   s.effectiveAPIKey(),
+	}
+	ctx := s.ctx
+	s.ModelsLoading = true
+	s.ModelsStatus = "正在自动读取模型列表…"
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		models, err := llm.FetchModels(ctx, cfg)
+		s.postUI(func() {
+			s.ModelsLoading = false
+			if err != nil {
+				s.ModelsStatus = "拉取模型失败：" + err.Error()
+				return
+			}
+			s.AvailableModels = models
+			s.ModelsStatus = fmt.Sprintf("已自动读取 %d 个模型", len(models))
+			if len(models) == 0 {
+				return
+			}
+			current := strings.TrimSpace(s.Cfg.Model)
+			for _, m := range models {
+				if m == current {
+					return
+				}
+			}
+			pick := pickPreferredModel(models)
+			if pick == "" {
+				return
+			}
+			s.Cfg.Model = pick
+			if s.saveConfig() {
+				_ = s.ReloadHarness()
+			}
+		})
+	}()
+}
+
+// SelectModel 切换当前使用的模型；在远程供应商模式下立即持久化并重建 Harness。
+func (s *AppState) SelectModel(modelID string) {
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" || modelID == s.Cfg.Model {
+		return
+	}
+	s.Cfg.Model = modelID
+	if s.Cfg.ProviderMode == "openai" || s.Cfg.ProviderMode == "ollama" {
+		if !s.saveConfig() {
+			return
+		}
+		if err := s.ReloadHarness(); err != nil {
+			return
+		}
+	}
+	s.StatusBanner = "已切换模型：" + modelID
 }
 
 // ---------- 主线程数据刷新辅助 ----------
@@ -1979,6 +2088,9 @@ func (s *AppState) SaveSettings() {
 	s.ErrorBanner = ""
 	s.StatusBanner = "设置已保存并生效。"
 	s.RefreshAll()
+	if s.Cfg.ProviderMode == "openai" || s.Cfg.ProviderMode == "ollama" {
+		s.FetchModelsAsync()
+	}
 }
 
 // ClearAPIKey 清除系统凭据中保存的 API Key。

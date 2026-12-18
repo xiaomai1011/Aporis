@@ -64,27 +64,65 @@ func (s *AppState) settingsModelSection(c *ui.Context, t *ui.Theme) {
 		})
 
 		ui.Field(c, "模型名称", func() {
-			ui.TextInput(c, &s.Cfg.Model).FillWidth().Placeholder(defaultModel)
-		})
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.TextInput(c, &s.Cfg.Model).Grow(1).Placeholder(defaultModel)
+				btnLabel := "自动读取模型"
+				if s.ModelsLoading {
+					btnLabel = "读取中…"
+				}
+				if ui.Button(c, btnLabel).Disabled(s.ModelsLoading || mode == "mock").Clicked() {
+					s.FetchModelsAsync()
+				}
+			})
+		}).Description("启动与保存设置时会自动从 /models 读取可用模型，下拉选择后立即生效")
 
-		// 图像多模态支持。
+		// 模型列表拉取状态（语义色：加载中 / 成功 / 失败 / 提示）。
+		if status := strings.TrimSpace(s.ModelsStatus); status != "" {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+				switch {
+				case s.ModelsLoading:
+					ui.Spinner(c)
+					ui.Text(c, status).FontSize(12).TextColor(t.TextMuted)
+				case strings.Contains(status, "失败"):
+					ui.Text(c, status).FontSize(12).TextColor(t.Danger)
+				case strings.HasPrefix(status, "已自动读取"):
+					ui.Text(c, status).FontSize(12).TextColor(t.Success)
+				case mode == "mock":
+					ui.Text(c, status).FontSize(12).TextColor(t.TextMuted)
+				default:
+					ui.Text(c, status).FontSize(12).TextColor(t.Warning)
+				}
+			})
+		}
+
+		// 可用模型一键切换：选中后立即持久化并重建 Harness。
+		if len(s.AvailableModels) > 0 {
+			ui.Field(c, "可用模型选择", func() {
+				selected := s.Cfg.Model
+				if ui.Select(c, &selected, s.AvailableModels).FillWidth().Changed() {
+					s.SelectModel(selected)
+				}
+			})
+		}
+
+		// 图像多模态支持（默认开启，兼容各类自定义网关模型名）。
 		vision := strings.TrimSpace(s.Cfg.SupportsVision)
 		if vision == "" {
 			vision = defaultVisionMode
 		}
 		ui.Field(c, "图像多模态支持", func() {
 			ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
+				settingsChoiceButton(c, "开启多模态 yes（默认）", "yes", vision, func(v string) {
+					s.Cfg.SupportsVision = v
+				})
 				settingsChoiceButton(c, "自动识别 auto", "auto", vision, func(v string) {
 					s.Cfg.SupportsVision = v
 				})
-				settingsChoiceButton(c, "强制支持 yes", "yes", vision, func(v string) {
-					s.Cfg.SupportsVision = v
-				})
-				settingsChoiceButton(c, "纯文本 no", "no", vision, func(v string) {
+				settingsChoiceButton(c, "仅纯文本 no", "no", vision, func(v string) {
 					s.Cfg.SupportsVision = v
 				})
 			})
-		}).Description("auto：由服务端能力声明自动判断；yes：强制按多模态请求；no：按纯文本处理。")
+		}).Description("默认开启多模态以兼容各类自定义网关模型名；若所选模型不支持图片，调用时仍会自动给出友好提示。")
 
 		ui.Divider(c)
 

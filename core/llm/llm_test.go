@@ -784,3 +784,136 @@ func TestInferVisionSupport(t *testing.T) {
 		}
 	}
 }
+
+func TestListModelsNormalizesAndDeduplicates(t *testing.T) {
+	var gotPath, gotAuth, gotTrace, gotMethod string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotMethod = r.Method
+		gotAuth = r.Header.Get("Authorization")
+		gotTrace = r.Header.Get("X-Trace")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"id":"zeta"},{"id":"alpha"},{"id":"alpha"},{"id":""},{"id":"  beta  "}]}`)
+	}))
+	defer srv.Close()
+
+	c := newClient(t, Config{
+		Provider:     ProviderOpenAI,
+		BaseURL:      srv.URL + "/v1/",
+		APIKey:       "sk-models",
+		ExtraHeaders: map[string]string{"X-Trace": "m1"},
+	})
+	models, err := c.ListModels(context.Background())
+	if err != nil {
+		t.Fatalf("ListModels: %v", err)
+	}
+	if gotMethod != http.MethodGet || gotPath != "/v1/models" {
+		t.Fatalf("request = %s %s", gotMethod, gotPath)
+	}
+	if gotAuth != "Bearer sk-models" || gotTrace != "m1" {
+		t.Fatalf("headers: auth=%q trace=%q", gotAuth, gotTrace)
+	}
+	want := []string{"alpha", "beta", "zeta"}
+	if strings.Join(models, ",") != strings.Join(want, ",") {
+		t.Fatalf("models = %v, want %v", models, want)
+	}
+
+	// FetchModels 复用同样的解析逻辑。
+	got, err := FetchModels(context.Background(), Config{
+		Provider: ProviderOpenAI,
+		BaseURL:  srv.URL + "/v1/",
+		APIKey:   "sk-models",
+	})
+	if err != nil || strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("FetchModels = %v, %v", got, err)
+	}
+}
+
+func TestListModelsOllamaNoAPIKey(t *testing.T) {
+	var gotPath, gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"models":[{"name":"qwen2.5:7b"},{"name":"llama3.2"}]}`)
+	}))
+	defer srv.Close()
+
+	models, err := FetchModels(context.Background(), Config{
+		Provider: ProviderOllama,
+		BaseURL:  srv.URL + "/v1",
+	})
+	if err != nil {
+		t.Fatalf("FetchModels ollama: %v", err)
+	}
+	if gotPath != "/v1/models" || gotAuth != "" {
+		t.Fatalf("path=%q auth=%q", gotPath, gotAuth)
+	}
+	if strings.Join(models, ",") != "llama3.2,qwen2.5:7b" {
+		t.Fatalf("models = %v", models)
+	}
+}
+
+func TestListModelsUnauthorizedMapping(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"error":{"message":"Invalid API key","code":"invalid_api_key"}}`)
+	}))
+	defer srv.Close()
+
+	c := newClient(t, Config{Provider: ProviderOpenAI, BaseURL: srv.URL + "/v1", APIKey: "bad"})
+	_, err := c.ListModels(context.Background())
+	if !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized, got %v", err)
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected *APIError 401, got %v", err)
+	}
+}
+
+func TestListModelsEndpointNormalization(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"id":"m1"}]}`)
+	}))
+	defer srv.Close()
+
+	for _, base := range []string{
+		srv.URL + "/v1",
+		srv.URL + "/v1/",
+		srv.URL + "/v1/chat/completions",
+		srv.URL + "/v1/models",
+	} {
+		gotPath = ""
+		c := newClient(t, Config{Provider: ProviderOpenAI, BaseURL: base, APIKey: "k"})
+		models, err := c.ListModels(context.Background())
+		if err != nil {
+			t.Fatalf("base=%q: %v", base, err)
+		}
+		if gotPath != "/v1/models" {
+			t.Fatalf("base=%q path=%q, want /v1/models", base, gotPath)
+		}
+		if len(models) != 1 || models[0] != "m1" {
+			t.Fatalf("base=%q models=%v", base, models)
+		}
+	}
+}
+
+func TestListModelsRespectsContextCancel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[]}`)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c := newClient(t, Config{Provider: ProviderOpenAI, BaseURL: srv.URL + "/v1", APIKey: "k"})
+	if _, err := c.ListModels(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
