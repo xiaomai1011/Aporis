@@ -103,6 +103,65 @@ func TestParseRulePackYAMLAndJSONRoundTrip(t *testing.T) {
 	}
 }
 
+func TestRulePackWeaknessNoteTemplateRoundTrip(t *testing.T) {
+	tmpl := "## {{.Title}}\n{{range .Items}}- {{.Title}}：{{.Reason}}\n{{end}}"
+	orig := RulePack{
+		ID: "custom-tpl", Name: "模板规则包", Description: "含盲区模板", Author: "tester",
+		StyleDirectives:      "第一行指令\n第二行",
+		GuardPreset:          PresetBalanced,
+		PassThreshold:        0.82,
+		EnableSemanticCheck:  true,
+		WeaknessNoteTemplate: tmpl,
+	}
+	text := FormatRulePackYAML(orig)
+	if !strings.Contains(text, "weakness_note_template: |\n") {
+		t.Fatalf("YAML 未以块标量输出盲区模板:\n%s", text)
+	}
+	got, err := ParseRulePack([]byte(text))
+	if err != nil {
+		t.Fatalf("解析含模板 YAML 失败: %v", err)
+	}
+	if got != orig {
+		t.Fatalf("YAML 往返不一致:\n got=%+v\nwant=%+v", got, orig)
+	}
+
+	jsonData, _ := json.Marshal(orig)
+	gotJSON, err := ParseRulePack(jsonData)
+	if err != nil || gotJSON != orig {
+		t.Fatalf("JSON 往返不一致: %+v err=%v", gotJSON, err)
+	}
+
+	// 单行值与 |- / >- 块标量兼容
+	inline := "name: 单行模板\nstyle_directives: 指令\nweakness_note_template: \"# {{.Title}}\"\n"
+	if got, err := ParseRulePack([]byte(inline)); err != nil || got.WeaknessNoteTemplate != "# {{.Title}}" {
+		t.Fatalf("单行模板解析失败: %+v err=%v", got, err)
+	}
+	for _, marker := range []string{"|-", ">", ">-"} {
+		block := "name: 块模板\nstyle_directives: 指令\nweakness_note_template: " + marker + "\n  行一\n  行二\n"
+		if got, err := ParseRulePack([]byte(block)); err != nil || got.WeaknessNoteTemplate != "行一\n行二" {
+			t.Fatalf("%s 块模板解析失败: %+v err=%v", marker, got, err)
+		}
+	}
+
+	// 旧版不含该字段的 YAML/JSON 规则包无损解析
+	legacyYAML := "id: legacy\nname: 旧规则包\ndescription: 旧版\nstyle_directives: |\n  旧指令\nbuiltin: false\nguard_preset: balanced\npass_threshold: 0.8\nenable_semantic_check: false\n"
+	gotLegacy, err := ParseRulePack([]byte(legacyYAML))
+	if err != nil || gotLegacy.Name != "旧规则包" || gotLegacy.StyleDirectives != "旧指令" || gotLegacy.WeaknessNoteTemplate != "" {
+		t.Fatalf("旧版 YAML 解析异常: %+v err=%v", gotLegacy, err)
+	}
+	legacyJSON := `{"id":"legacy","name":"旧规则包","style_directives":"旧指令","guard_preset":"balanced"}`
+	gotLegacyJSON, err := ParseRulePack([]byte(legacyJSON))
+	if err != nil || gotLegacyJSON.Name != "旧规则包" || gotLegacyJSON.WeaknessNoteTemplate != "" {
+		t.Fatalf("旧版 JSON 解析异常: %+v err=%v", gotLegacyJSON, err)
+	}
+
+	// 空模板时 YAML 省略该字段
+	noTmpl := FormatRulePackYAML(RulePack{ID: "x", Name: "无模板", StyleDirectives: "指令"})
+	if strings.Contains(noTmpl, "weakness_note_template") {
+		t.Fatalf("空模板不应输出该字段:\n%s", noTmpl)
+	}
+}
+
 func TestParseRulePackRejectsInvalid(t *testing.T) {
 	cases := []string{
 		"",

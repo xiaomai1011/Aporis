@@ -10,6 +10,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/xiaomai1011/pedagogy-harness/core/grounding"
 	"github.com/xiaomai1011/pedagogy-harness/core/ingest"
 	"github.com/xiaomai1011/pedagogy-harness/core/llm"
 	"github.com/xiaomai1011/pedagogy-harness/core/memory"
@@ -508,5 +509,196 @@ func TestExtractPromptTruncationAndMaxPoints(t *testing.T) {
 	}
 	if len(res.QuickRefCards) != 0 {
 		t.Fatalf("GenerateQuickRef=false still produced cards: %+v", res.QuickRefCards)
+	}
+}
+
+type knowledgeStubSearcher struct {
+	results []grounding.SearchResult
+	calls   int
+	queries []string
+}
+
+func (s *knowledgeStubSearcher) Name() string { return "stub" }
+
+func (s *knowledgeStubSearcher) Search(ctx context.Context, query string, maxResults int) ([]grounding.SearchResult, error) {
+	s.calls++
+	s.queries = append(s.queries, query)
+	return s.results, nil
+}
+
+func newKnowledgeStubGrounder(searcher *knowledgeStubSearcher) *grounding.Grounder {
+	return grounding.NewGrounder(grounding.Config{Enabled: true, Provider: "stub", MaxResults: 3}, searcher)
+}
+
+const quickRefGroundingReply = `{
+  "subject": "计算机网络",
+  "knowledge_points": [{
+    "title": "TCP 三次握手",
+    "summary": "SYN、SYN-ACK、ACK",
+    "chunk_seq": 1,
+    "rubric": [
+      {"criterion": "能说出三次握手报文", "weight": 1, "must_hit": true},
+      {"criterion": "能说明同步序列号", "weight": 1, "must_hit": false}
+    ]
+  }],
+  "quickref_cards": [{
+    "title": "三次握手速查",
+    "kp_title": "TCP 三次握手",
+    "summary": "SYN → SYN-ACK → ACK",
+    "pitfalls": "漏掉第三次 ACK",
+    "comparisons": "与四次挥手对比",
+    "locator": "L1"
+  }]
+}`
+
+func TestQuickRefGroundingAutoShortImageAndLong(t *testing.T) {
+	searcher := &knowledgeStubSearcher{results: []grounding.SearchResult{
+		{Title: "TCP 握手参考", URL: "https://example.com/tcp", Snippet: "三次握手", Source: "stub"},
+	}}
+	grounder := newKnowledgeStubGrounder(searcher)
+
+	// 短提纲 (<600 rune) 在 auto 下触发联网
+	short, err := ingest.IngestBytes("short.md", []byte("# 提纲\n\nTCP 三次握手建立连接。\n"), ingest.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mock := &llm.MockProvider{Caps: llm.Capabilities{JSONMode: true}, Replies: []llm.MockReply{{Content: quickRefGroundingReply}}}
+	res, err := NewExtractor(mock).Extract(context.Background(), short, ExtractOptions{
+		Grounder: grounder, WebGroundingMode: "auto",
+	})
+	if err != nil {
+		t.Fatalf("Extract short: %v", err)
+	}
+	if searcher.calls != 1 {
+		t.Fatalf("短提纲应触发 1 次联网，实际 %d", searcher.calls)
+	}
+	if len(res.QuickRefCards) != 1 {
+		t.Fatalf("cards = %d", len(res.QuickRefCards))
+	}
+	cits := res.QuickRefCards[0].Citations
+	if len(cits) != 2 {
+		t.Fatalf("应保留本地引用并追加网页引用: %+v", cits)
+	}
+	if cits[0].URL != "" || cits[0].SourceID != short.Source.ID {
+		t.Fatalf("本地引用异常: %+v", cits[0])
+	}
+	web := cits[1]
+	if web.URL != "https://example.com/tcp" || web.SourceID != "" || web.Locator != "联网参考" || web.Label != "TCP 握手参考" {
+		t.Fatalf("网页引用异常: %+v", web)
+	}
+
+	// off 模式不联网
+	searcher.calls = 0
+	mock2 := &llm.MockProvider{Caps: llm.Capabilities{JSONMode: true}, Replies: []llm.MockReply{{Content: quickRefGroundingReply}}}
+	resOff, err := NewExtractor(mock2).Extract(context.Background(), short, ExtractOptions{
+		Grounder: grounder, WebGroundingMode: "off",
+	})
+	if err != nil {
+		t.Fatalf("Extract off: %v", err)
+	}
+	if searcher.calls != 0 || len(resOff.QuickRefCards[0].Citations) != 1 {
+		t.Fatalf("off 模式不应联网: calls=%d cits=%+v", searcher.calls, resOff.QuickRefCards[0].Citations)
+	}
+
+	// 图片素材在 auto 下触发联网
+	pngData := makeTestPNG(t)
+	imgRes, err := ingest.IngestBytes("shot.png", pngData, ingest.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	searcher.calls = 0
+	mockImg := &llm.MockProvider{Caps: llm.Capabilities{Vision: true, JSONMode: true}, Replies: []llm.MockReply{{Content: quickRefGroundingReply}}}
+	resImg, err := NewExtractor(mockImg).Extract(context.Background(), imgRes, ExtractOptions{
+		Grounder: grounder, WebGroundingMode: "auto",
+	})
+	if err != nil {
+		t.Fatalf("Extract image: %v", err)
+	}
+	if searcher.calls != 1 || len(resImg.QuickRefCards[0].Citations) != 2 {
+		t.Fatalf("图片素材应触发联网: calls=%d cits=%+v", searcher.calls, resImg.QuickRefCards[0].Citations)
+	}
+
+	// 长文 (>=600 rune) 在 auto 下不联网
+	longText := "# 长文\n\n" + strings.Repeat("中文内容", 200) + "\n"
+	longRes, err := ingest.IngestBytes("long.md", []byte(longText), ingest.Options{MaxChunkBytes: 100000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	searcher.calls = 0
+	mockLong := &llm.MockProvider{Caps: llm.Capabilities{JSONMode: true}, Replies: []llm.MockReply{{Content: quickRefGroundingReply}}}
+	resLong, err := NewExtractor(mockLong).Extract(context.Background(), longRes, ExtractOptions{
+		Grounder: grounder, WebGroundingMode: "auto",
+	})
+	if err != nil {
+		t.Fatalf("Extract long: %v", err)
+	}
+	if searcher.calls != 0 || len(resLong.QuickRefCards[0].Citations) != 1 {
+		t.Fatalf("长文 auto 不应联网: calls=%d cits=%+v", searcher.calls, resLong.QuickRefCards[0].Citations)
+	}
+
+	// always 模式下长文也联网
+	searcher.calls = 0
+	mockAlways := &llm.MockProvider{Caps: llm.Capabilities{JSONMode: true}, Replies: []llm.MockReply{{Content: quickRefGroundingReply}}}
+	resAlways, err := NewExtractor(mockAlways).Extract(context.Background(), longRes, ExtractOptions{
+		Grounder: grounder, WebGroundingMode: "always",
+	})
+	if err != nil || searcher.calls != 1 || len(resAlways.QuickRefCards[0].Citations) != 2 {
+		t.Fatalf("always 模式应联网: calls=%d err=%v", searcher.calls, err)
+	}
+}
+
+func TestQuickRefGroundingExtractAndSavePreservesURL(t *testing.T) {
+	searcher := &knowledgeStubSearcher{results: []grounding.SearchResult{
+		{Title: "TCP 握手参考", URL: "https://example.com/tcp", Snippet: "三次握手", Source: "stub"},
+	}}
+	grounder := newKnowledgeStubGrounder(searcher)
+	short, err := ingest.IngestBytes("short.md", []byte("# 提纲\n\nTCP 三次握手建立连接。\n"), ingest.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mock := &llm.MockProvider{Caps: llm.Capabilities{JSONMode: true}, Replies: []llm.MockReply{{Content: quickRefGroundingReply}}}
+	store, err := memory.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	res, err := NewExtractor(mock).ExtractAndSave(context.Background(), store, short, ExtractOptions{
+		Grounder: grounder, WebGroundingMode: "auto",
+	})
+	if err != nil {
+		t.Fatalf("ExtractAndSave: %v", err)
+	}
+	if len(res.QuickRefCards) != 1 {
+		t.Fatalf("cards = %d", len(res.QuickRefCards))
+	}
+	card := res.QuickRefCards[0]
+	var localCit, webCit *memory.Citation
+	for i := range card.Citations {
+		c := card.Citations[i]
+		if c.URL != "" {
+			webCit = &card.Citations[i]
+		} else {
+			localCit = &card.Citations[i]
+		}
+	}
+	if localCit == nil || localCit.SourceID != res.Source.ID {
+		t.Fatalf("本地引用 SourceID 未正确回填: %+v", card.Citations)
+	}
+	if webCit == nil || webCit.URL != "https://example.com/tcp" || webCit.SourceID != "" {
+		t.Fatalf("网页引用被错误覆盖或丢失: %+v", card.Citations)
+	}
+	stored, err := store.GetQuickRefCard(card.ID)
+	if err != nil {
+		t.Fatalf("GetQuickRefCard: %v", err)
+	}
+	foundURL := false
+	for _, c := range stored.Citations {
+		if c.URL == "https://example.com/tcp" && c.SourceID == "" && c.Locator == "联网参考" {
+			foundURL = true
+		}
+	}
+	if !foundURL {
+		t.Fatalf("落库后网页引用 URL 丢失: %+v", stored.Citations)
 	}
 }

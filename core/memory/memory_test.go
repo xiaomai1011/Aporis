@@ -765,6 +765,101 @@ func TestWeaknessDocStaleAndExternalPathSafety(t *testing.T) {
 	}
 }
 
+func TestWeaknessDocCustomTemplate(t *testing.T) {
+	// ValidateWeaknessTemplate 边界校验
+	if err := ValidateWeaknessTemplate(""); err != nil {
+		t.Fatalf("空模板应合法: %v", err)
+	}
+	if err := ValidateWeaknessTemplate("   \n "); err != nil {
+		t.Fatalf("空白模板应合法: %v", err)
+	}
+	if err := ValidateWeaknessTemplate(DefaultWeaknessDocTemplate); err != nil {
+		t.Fatalf("默认模板应合法: %v", err)
+	}
+	custom := "## 自定义盲区：{{.Title}}（{{.Subject}}）\n{{range .Items}}- {{.Title}}：{{.Reason}}\n{{end}}"
+	if err := ValidateWeaknessTemplate(custom); err != nil {
+		t.Fatalf("合法自定义模板被拒绝: %v", err)
+	}
+	if err := ValidateWeaknessTemplate("{{range .Items}}{{.Title}"); err == nil {
+		t.Fatal("非法模板语法应被拒绝")
+	}
+	if err := ValidateWeaknessTemplate("{{.NotAField}}"); err == nil {
+		t.Fatal("非法字段访问应被拒绝")
+	}
+
+	st := openTestStore(t)
+	baseDir := t.TempDir()
+	src, _ := st.SaveSource(Source{Title: "操作系统", Subject: "操作系统"})
+	kp, _ := st.SaveKnowledgePoint(KnowledgePoint{SourceID: src.ID, Subject: "操作系统", Title: "死锁条件", Enabled: true})
+	sess, _ := st.CreateSession(Session{Mode: SessionStudy, Subject: "操作系统", SourceID: src.ID, Title: "模板会话"})
+	if _, err := st.RecordWeakness(Weakness{
+		KPID: kp.ID, SessionID: sess.ID, SourceID: src.ID, Subject: "操作系统",
+		Title: "死锁条件", Reason: "漏答循环等待", HintLevelUsed: 1, Notes: "复习",
+	}); err != nil {
+		t.Fatalf("RecordWeakness: %v", err)
+	}
+
+	// 自定义模板正常渲染
+	docPath, err := st.SyncSessionWeaknessDocWithTemplate(baseDir, sess.ID, custom)
+	if err != nil {
+		t.Fatalf("自定义模板同步失败: %v", err)
+	}
+	data, err := os.ReadFile(docPath)
+	if err != nil {
+		t.Fatalf("读取文档失败: %v", err)
+	}
+	text := string(data)
+	if !strings.Contains(text, "## 自定义盲区：模板会话（操作系统）") || !strings.Contains(text, "- 死锁条件：漏答循环等待") {
+		t.Fatalf("自定义模板渲染内容不符:\n%s", text)
+	}
+
+	// 空模板保持默认输出格式
+	defaultPath, err := st.SyncSessionWeaknessDoc(baseDir, sess.ID)
+	if err != nil {
+		t.Fatalf("默认同步失败: %v", err)
+	}
+	data, _ = os.ReadFile(defaultPath)
+	text = string(data)
+	for _, needle := range []string{"# 盲区清单：模板会话", "## 1. 死锁条件", "- 原因：漏答循环等待", "- 提示等级：1"} {
+		if !strings.Contains(text, needle) {
+			t.Fatalf("空模板未输出默认格式，缺少 %q:\n%s", needle, text)
+		}
+	}
+
+	// 非法模板运行时优雅降级为默认格式
+	fallbackPath, err := st.SyncSessionWeaknessDocWithTemplate(baseDir, sess.ID, "{{range .Items}}{{.Title}")
+	if err != nil {
+		t.Fatalf("非法模板不应阻断同步: %v", err)
+	}
+	data, _ = os.ReadFile(fallbackPath)
+	text = string(data)
+	if !strings.Contains(text, "# 盲区清单：模板会话") || !strings.Contains(text, "死锁条件") {
+		t.Fatalf("非法模板未降级为默认格式:\n%s", text)
+	}
+
+	// 非法字段访问运行时同样降级
+	fallbackPath, err = st.SyncSessionWeaknessDocWithTemplate(baseDir, sess.ID, "{{.NoSuchField}}")
+	if err != nil {
+		t.Fatalf("非法字段模板不应阻断同步: %v", err)
+	}
+	data, _ = os.ReadFile(fallbackPath)
+	if !strings.Contains(string(data), "# 盲区清单：模板会话") {
+		t.Fatalf("非法字段模板未降级为默认格式:\n%s", string(data))
+	}
+
+	// 0 活跃盲区时自定义模板仍安全删除文档
+	if _, err := st.ResolveActiveWeaknessesByKP(kp.ID, sess.ID); err != nil {
+		t.Fatalf("归档盲区失败: %v", err)
+	}
+	path, err := st.SyncSessionWeaknessDocWithTemplate(baseDir, sess.ID, custom)
+	if err != nil || path != "" {
+		t.Fatalf("归零同步应返回空路径: path=%q err=%v", path, err)
+	}
+	if _, err := os.Stat(docPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("归零后盲区文档应被删除: %v", err)
+	}
+}
+
 func TestTimeSerializationUTC(t *testing.T) {
 	st := openTestStore(t)
 	ts := time.Date(2026, 12, 18, 8, 0, 0, 123456789, time.FixedZone("CST", 8*3600))

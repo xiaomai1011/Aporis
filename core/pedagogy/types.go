@@ -10,16 +10,17 @@ import (
 
 // TutorConfig 配置教学编排器。
 type TutorConfig struct {
-	Provider        llm.Provider
-	Store           *memory.Store
-	Assembler       *hctx.Assembler
-	Guard           *guardrail.Guard
-	Grounder        *grounding.Grounder
-	AgentSpec       string
-	StyleDirectives string
-	NotesDir        string
-	Budget          hctx.Budget
-	PassThreshold   float64
+	Provider             llm.Provider
+	Store                *memory.Store
+	Assembler            *hctx.Assembler
+	Guard                *guardrail.Guard
+	Grounder             *grounding.Grounder
+	AgentSpec            string
+	StyleDirectives      string
+	WeaknessNoteTemplate string
+	NotesDir             string
+	Budget               hctx.Budget
+	PassThreshold        float64
 }
 
 // StepTrace 汇总单步教学动作的执行轨迹，供「Harness 透视」消费。

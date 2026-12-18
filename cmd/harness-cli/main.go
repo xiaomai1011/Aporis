@@ -53,7 +53,7 @@ func runWithAgentSpec(args []string, stdout, stderr io.Writer, agentSpecPath str
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintf(w, "用法：\n  %s --version\n  %s doctor\n  %s demo [--mock] [--layer2] [--notes-dir <dir>]\n  %s eval [--mock] [--dataset <path>] [--out <report.md>] [--json-out <report.json>]\n",
+	fmt.Fprintf(w, "用法：\n  %s --version\n  %s doctor\n  %s demo [--mock] [--layer2] [--notes-dir <dir>]\n  %s eval [--mock[=true|false]] [--dataset <path>] [--out <report.md>] [--json-out <report.json>]\n    [--provider openai|ollama] [--base-url <url>] [--model <name>] [--api-key <key>] [--timeout <duration>]\n",
 		engine.AppName, engine.AppName, engine.AppName, engine.AppName)
 }
 

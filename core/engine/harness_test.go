@@ -465,3 +465,89 @@ func TestHarnessStyleDirectivesAndManualKnowledgePoint(t *testing.T) {
 		t.Fatalf("ListSessions: %d err=%v", len(sessions), err)
 	}
 }
+
+func TestHarnessWeaknessTemplateAndQuickRefGrounding(t *testing.T) {
+	notesDir := t.TempDir()
+	searcher := &engineStubSearcher{results: []grounding.SearchResult{
+		{Title: "TCP 握手参考", URL: "https://example.com/tcp", Snippet: "三次握手同步序列号", Source: "stub"},
+	}}
+	grounder := grounding.NewGrounder(grounding.Config{Enabled: true, Provider: "stub", MaxResults: 3}, searcher)
+	tmpl := "# 自定义盲区 {{.Title}}\n{{range .Items}}- {{.Title}}｜{{.Reason}}\n{{end}}"
+	mock := &llm.MockProvider{Replies: []llm.MockReply{
+		{Content: harnessExtractionJSON},
+		{Content: harnessGradeJSON},
+	}}
+	h, err := NewHarness(Config{
+		Provider:             mock,
+		NotesDir:             notesDir,
+		WeaknessNoteTemplate: tmpl,
+		Grounder:             grounder,
+		PassThreshold:        0.80,
+	})
+	if err != nil {
+		t.Fatalf("NewHarness: %v", err)
+	}
+	defer h.Close()
+	ctx := context.Background()
+
+	// 短资料导入：Config.Grounder 自动注入，速查卡追加网页引用且保留 URL。
+	outcome, err := h.ImportBytes(ctx, "net.md", []byte(harnessTestMarkdown),
+		ingest.Options{}, knowledge.ExtractOptions{MaxPoints: 4, MinRubricPerPoint: 2, MaxRubricPerPoint: 4})
+	if err != nil {
+		t.Fatalf("ImportBytes: %v", err)
+	}
+	if len(outcome.Extraction.QuickRefCards) == 0 {
+		t.Fatal("缺少速查卡")
+	}
+	foundWeb := false
+	for _, card := range outcome.Extraction.QuickRefCards {
+		for _, c := range card.Citations {
+			if c.URL == "https://example.com/tcp" && c.SourceID == "" && c.Locator == "联网参考" {
+				foundWeb = true
+			}
+		}
+		stored, err := h.Store().GetQuickRefCard(card.ID)
+		if err != nil {
+			t.Fatalf("GetQuickRefCard: %v", err)
+		}
+		hasURL := false
+		for _, c := range stored.Citations {
+			if c.URL == "https://example.com/tcp" {
+				hasURL = true
+			}
+		}
+		if !hasURL {
+			t.Fatalf("落库速查卡丢失网页引用 URL: %+v", stored.Citations)
+		}
+	}
+	if !foundWeb {
+		t.Fatalf("速查卡未追加网页引用: %+v", outcome.Extraction.QuickRefCards)
+	}
+
+	// 触发盲区文档生成：自定义模板生效。
+	kp := outcome.Extraction.Points[0].Point
+	sess, err := h.StartStudySession(outcome.Extraction.Source.ID, "计网学习")
+	if err != nil {
+		t.Fatalf("StartStudySession: %v", err)
+	}
+	res, err := h.SubmitAnswer(ctx, pedagogy.SubmitAnswerRequest{
+		SessionID: sess.ID, KPID: kp.ID, Answer: "客户端发 SYN，服务端回 SYN+ACK，客户端再发 ACK。", HintLevelUsed: 1,
+	})
+	if err != nil {
+		t.Fatalf("SubmitAnswer: %v", err)
+	}
+	if len(res.SyncedDocs) != 1 {
+		t.Fatalf("期望同步盲区文档，实际 %v", res.SyncedDocs)
+	}
+	data, err := os.ReadFile(res.SyncedDocs[0])
+	if err != nil {
+		t.Fatalf("读取盲区文档失败: %v", err)
+	}
+	text := string(data)
+	if !strings.Contains(text, "# 自定义盲区 计网学习") || !strings.Contains(text, "- TCP 三次握手｜") {
+		t.Fatalf("自定义盲区模板未生效:\n%s", text)
+	}
+	if strings.Contains(text, "# 盲区清单：") {
+		t.Fatalf("不应输出默认模板:\n%s", text)
+	}
+}

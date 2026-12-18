@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/xiaomai1011/pedagogy-harness/core/grounding"
 	"github.com/xiaomai1011/pedagogy-harness/core/memory"
 )
 
@@ -25,6 +26,10 @@ type ExtractOptions struct {
 	GenerateQuickRef  *bool
 	AgentSpec         string
 	MaxPromptBytes    int
+	// Grounder 为可选联网查证器；nil 表示不联网。
+	Grounder *grounding.Grounder
+	// WebGroundingMode 控制速查卡联网查证触发策略："" / "auto" / "always" / "off"。
+	WebGroundingMode string
 }
 
 func (o ExtractOptions) normalized() ExtractOptions {

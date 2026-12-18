@@ -1,13 +1,103 @@
 package memory
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"text/template"
 	"unicode"
 )
+
+// WeaknessDocTemplateData 是自定义盲区 Markdown 模板可访问的数据。
+type WeaknessDocTemplateData struct {
+	Title     string
+	SessionID string
+	Subject   string
+	Mode      string
+	UpdatedAt string
+	Items     []Weakness
+}
+
+// DefaultWeaknessDocTemplate 是与内置默认格式一致的 text/template 模板。
+const DefaultWeaknessDocTemplate = `# 盲区清单：{{.Title}}
+
+- 会话 ID：` + "`{{.SessionID}}`" + `
+- 学科：{{.Subject}}
+- 模式：{{.Mode}}
+- 更新时间：{{.UpdatedAt}}
+
+{{range $i, $w := .Items}}## {{inc $i}}. {{$w.Title}}
+
+- 知识点 ID：` + "`{{$w.KPID}}`" + `
+- 出处：{{$w.SourceID}}
+- 原因：{{$w.Reason}}
+- 提示等级：{{$w.HintLevelUsed}}
+- 是否放弃：{{if $w.GaveUp}}是{{else}}否{{end}}
+- 备注：{{$w.Notes}}
+
+{{end}}`
+
+var weaknessTemplateFuncs = template.FuncMap{
+	"inc": func(i int) int { return i + 1 },
+}
+
+func newWeaknessTemplate(tmpl string) (*template.Template, error) {
+	return template.New("weakness").Funcs(weaknessTemplateFuncs).Option("missingkey=zero").Parse(tmpl)
+}
+
+// ValidateWeaknessTemplate 校验自定义盲区模板语法与字段访问；空串视为合法（使用默认格式）。
+func ValidateWeaknessTemplate(tmpl string) error {
+	if strings.TrimSpace(tmpl) == "" {
+		return nil
+	}
+	t, err := newWeaknessTemplate(tmpl)
+	if err != nil {
+		return fmt.Errorf("盲区 Markdown 模板语法错误: %w", err)
+	}
+	if err := t.Execute(io.Discard, WeaknessDocTemplateData{}); err != nil {
+		return fmt.Errorf("盲区 Markdown 模板字段访问错误: %w", err)
+	}
+	return nil
+}
+
+func renderDefaultWeaknessDoc(data WeaknessDocTemplateData) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# 盲区清单：%s\n\n", data.Title)
+	fmt.Fprintf(&b, "- 会话 ID：`%s`\n", data.SessionID)
+	fmt.Fprintf(&b, "- 学科：%s\n", data.Subject)
+	fmt.Fprintf(&b, "- 模式：%s\n", data.Mode)
+	fmt.Fprintf(&b, "- 更新时间：%s\n\n", data.UpdatedAt)
+	for i, w := range data.Items {
+		fmt.Fprintf(&b, "## %d. %s\n\n", i+1, w.Title)
+		fmt.Fprintf(&b, "- 知识点 ID：`%s`\n", w.KPID)
+		fmt.Fprintf(&b, "- 出处：%s\n", w.SourceID)
+		fmt.Fprintf(&b, "- 原因：%s\n", w.Reason)
+		fmt.Fprintf(&b, "- 提示等级：%d\n", w.HintLevelUsed)
+		if w.GaveUp {
+			b.WriteString("- 是否放弃：是\n")
+		} else {
+			b.WriteString("- 是否放弃：否\n")
+		}
+		fmt.Fprintf(&b, "- 备注：%s\n\n", w.Notes)
+	}
+	return b.String()
+}
+
+func renderWeaknessDoc(data WeaknessDocTemplateData, tmpl string) string {
+	if strings.TrimSpace(tmpl) != "" {
+		if t, err := newWeaknessTemplate(tmpl); err == nil {
+			var buf bytes.Buffer
+			if err := t.Execute(&buf, data); err == nil {
+				return buf.String()
+			}
+		}
+	}
+	return renderDefaultWeaknessDoc(data)
+}
 
 // sanitizeSegment 清理单段路径，移除 Windows 非法字符与首尾点/空格，防止路径穿越。
 func sanitizeSegment(name string) string {
@@ -119,6 +209,12 @@ func writeFileAtomic(path string, data []byte) error {
 
 // SyncSessionWeaknessDoc 根据会话当前 active 盲区生成或清理本地 Markdown 盲区文档。
 func (s *Store) SyncSessionWeaknessDoc(baseDir, sessionID string) (string, error) {
+	return s.SyncSessionWeaknessDocWithTemplate(baseDir, sessionID, "")
+}
+
+// SyncSessionWeaknessDocWithTemplate 与 SyncSessionWeaknessDoc 相同，但支持自定义 text/template 模板。
+// 空模板或模板解析/执行失败时优雅降级为默认格式，不阻断学习闭环。
+func (s *Store) SyncSessionWeaknessDocWithTemplate(baseDir, sessionID, tmpl string) (string, error) {
 	sess, err := s.GetSession(sessionID)
 	if err != nil {
 		return "", err
@@ -152,26 +248,16 @@ func (s *Store) SyncSessionWeaknessDoc(baseDir, sessionID string) (string, error
 	if title == "" {
 		title = sess.ID
 	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "# 盲区清单：%s\n\n", title)
-	fmt.Fprintf(&b, "- 会话 ID：`%s`\n", sess.ID)
-	fmt.Fprintf(&b, "- 学科：%s\n", sess.Subject)
-	fmt.Fprintf(&b, "- 模式：%s\n", sess.Mode)
-	fmt.Fprintf(&b, "- 更新时间：%s\n\n", formatTime(nowUTC()))
-	for i, w := range active {
-		fmt.Fprintf(&b, "## %d. %s\n\n", i+1, w.Title)
-		fmt.Fprintf(&b, "- 知识点 ID：`%s`\n", w.KPID)
-		fmt.Fprintf(&b, "- 出处：%s\n", w.SourceID)
-		fmt.Fprintf(&b, "- 原因：%s\n", w.Reason)
-		fmt.Fprintf(&b, "- 提示等级：%d\n", w.HintLevelUsed)
-		if w.GaveUp {
-			b.WriteString("- 是否放弃：是\n")
-		} else {
-			b.WriteString("- 是否放弃：否\n")
-		}
-		fmt.Fprintf(&b, "- 备注：%s\n\n", w.Notes)
+	data := WeaknessDocTemplateData{
+		Title:     title,
+		SessionID: sess.ID,
+		Subject:   sess.Subject,
+		Mode:      string(sess.Mode),
+		UpdatedAt: formatTime(nowUTC()),
+		Items:     active,
 	}
-	if err := writeFileAtomic(docPath, []byte(b.String())); err != nil {
+	content := renderWeaknessDoc(data, tmpl)
+	if err := writeFileAtomic(docPath, []byte(content)); err != nil {
 		return "", err
 	}
 	if err := s.UpdateSessionWeaknessDocPath(sessionID, docPath); err != nil {

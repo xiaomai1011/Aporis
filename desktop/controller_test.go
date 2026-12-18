@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -17,8 +18,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/xiaomai1011/pedagogy-harness/core/engine"
+	"github.com/xiaomai1011/pedagogy-harness/core/grounding"
 	"github.com/xiaomai1011/pedagogy-harness/core/guardrail"
 	"github.com/xiaomai1011/pedagogy-harness/core/ingest"
 	"github.com/xiaomai1011/pedagogy-harness/core/knowledge"
@@ -1871,5 +1874,210 @@ func TestImportWarningsSurfacedInMessageAndBanner(t *testing.T) {
 	}
 	if !strings.Contains(st.StatusBanner, "（含 3 条解析提示）") {
 		t.Fatalf("StatusBanner 应附带解析提示计数: %q", st.StatusBanner)
+	}
+}
+
+func TestCustomRulePackWeaknessNoteTemplate(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+
+	// 非法模板语法应报错且不污染现有配置。
+	st.CustomPackName = "非法模板包"
+	st.CustomPackDesc = "包含非法模板语法"
+	st.CustomPackDirectives = "请围绕原文提问。"
+	st.CustomPackWeaknessTemplate = "{{if .Title"
+	st.SaveCustomRulePack()
+	if !strings.Contains(st.ErrorBanner, "盲区笔记模板无效") {
+		t.Fatalf("非法模板应报错，实际 ErrorBanner=%q", st.ErrorBanner)
+	}
+	if len(st.Cfg.CustomPacks) != 0 {
+		t.Fatalf("非法模板不应保存规则包，实际数量 %d", len(st.Cfg.CustomPacks))
+	}
+	if loaded, err := LoadAppConfig(dir); err != nil || len(loaded.CustomPacks) != 0 {
+		t.Fatalf("非法模板不应落盘: packs=%d err=%v", len(loaded.CustomPacks), err)
+	}
+
+	// 合法模板保存后持久化、清空表单并生效于盲区文档。
+	tmpl := "# 自定义盲区：{{.Title}}\n\n{{range $i, $w := .Items}}## {{inc $i}}. {{$w.Title}}\n- 原因：{{$w.Reason}}\n{{end}}"
+	st.CustomPackName = "自定义盲区模板包"
+	st.CustomPackDesc = "使用自定义盲区笔记"
+	st.CustomPackDirectives = "请围绕原文提问。"
+	st.CustomPackWeaknessTemplate = tmpl
+	st.SaveCustomRulePack()
+	if st.ErrorBanner != "" {
+		t.Fatalf("合法模板保存失败: %s", st.ErrorBanner)
+	}
+	if len(st.Cfg.CustomPacks) != 1 {
+		t.Fatalf("合法模板规则包数量 = %d, want 1", len(st.Cfg.CustomPacks))
+	}
+	if got := st.Cfg.CustomPacks[0].WeaknessNoteTemplate; got != tmpl {
+		t.Fatalf("WeaknessNoteTemplate = %q, want %q", got, tmpl)
+	}
+	if st.CustomPackWeaknessTemplate != "" {
+		t.Fatalf("保存后应清空输入字段，实际 %q", st.CustomPackWeaknessTemplate)
+	}
+	loaded, err := LoadAppConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadAppConfig: %v", err)
+	}
+	if len(loaded.CustomPacks) != 1 || loaded.CustomPacks[0].WeaknessNoteTemplate != tmpl {
+		t.Fatalf("自定义模板未持久化: %+v", loaded.CustomPacks)
+	}
+
+	// 触发盲区写入后，磁盘上的盲区文档应符合自定义模板格式。
+	st.LoadSampleMaterialAsync()
+	settle(st)
+	tcpKP, ok := findKPByTitle(st, "TCP")
+	if !ok {
+		t.Fatalf("未找到 TCP 考点: %+v", st.KnowledgePoints)
+	}
+	st.SelectKP(tcpKP.ID)
+	st.GiveUpAsync()
+	settle(st)
+	if st.ErrorBanner != "" {
+		t.Fatalf("GiveUpAsync 出错: %s", st.ErrorBanner)
+	}
+	weakRoot := filepath.Join(st.Cfg.NotesDir, "weaknesses")
+	var docPath string
+	if err := filepath.Walk(weakRoot, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() && strings.HasSuffix(path, ".md") {
+			docPath = path
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("遍历盲区目录失败: %v", err)
+	}
+	if docPath == "" {
+		t.Fatalf("未生成盲区 Markdown 文档: %s", weakRoot)
+	}
+	data, err := os.ReadFile(docPath)
+	if err != nil {
+		t.Fatalf("读取盲区文档失败: %v", err)
+	}
+	text := string(data)
+	if !strings.Contains(text, "# 自定义盲区：") || !strings.Contains(text, "## 1. TCP 三次握手") || !strings.Contains(text, "- 原因：") {
+		t.Fatalf("盲区文档未按自定义模板渲染:\n%s", text)
+	}
+	if strings.Contains(text, "- 会话 ID：") {
+		t.Fatalf("盲区文档不应使用默认模板格式:\n%s", text)
+	}
+}
+
+func TestTrustedSearcherPluginMountedIntoGrounder(t *testing.T) {
+	dir := t.TempDir()
+	pluginDir := filepath.Join(dir, "plugins", "demo-searcher")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	manifest := "id: demo-searcher\nname: 演示搜索插件\nversion: 0.1.0\nkind: searcher\ncommand: [\"go\", \"run\", \".\"]\ntimeout_seconds: 20\n"
+	if err := os.WriteFile(filepath.Join(pluginDir, "plugin.yaml"), []byte(manifest), 0o644); err != nil {
+		t.Fatalf("写入插件清单失败: %v", err)
+	}
+	src := `package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"os"
+)
+
+type request struct {
+	ID json.RawMessage ` + "`json:\"id\"`" + `
+}
+
+type result struct {
+	Results []map[string]string ` + "`json:\"results\"`" + `
+}
+
+func main() {
+	line, _ := bufio.NewReader(os.Stdin).ReadBytes('\n')
+	var req request
+	if err := json.Unmarshal(line, &req); err != nil {
+		return
+	}
+	var id any = 1
+	if len(req.ID) > 0 {
+		_ = json.Unmarshal(req.ID, &id)
+	}
+	resp := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"result": result{Results: []map[string]string{{
+			"Title":   "外部搜索结果",
+			"URL":     "https://custom.example.test/demo",
+			"Snippet": "来自外部搜索插件",
+			"Source":  "demo-searcher",
+		}}},
+	}
+	_ = json.NewEncoder(os.Stdout).Encode(resp)
+}
+`
+	if err := os.WriteFile(filepath.Join(pluginDir, "main.go"), []byte(src), 0o644); err != nil {
+		t.Fatalf("写入插件源码失败: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "go.mod"), []byte("module aporis-plugin/demo-searcher\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatalf("写入插件 go.mod 失败: %v", err)
+	}
+
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+
+	if _, ok := findCapabilityPlugin(st.CapabilityPlugins, "demo-searcher"); !ok {
+		t.Fatalf("启动时应发现已持久化的外部搜索插件: %+v", st.CapabilityPlugins)
+	}
+
+	cfg := grounding.DefaultConfig()
+	// Provider=off 禁用内置搜索源，确保结果只可能来自外部插件。
+	cfg.Provider = "off"
+	cfg.Timeout = 20 * time.Second
+	cfg.MaxResults = 3
+
+	// 未信任时：buildGrounder 不应挂载外部插件。
+	untrustedGrounder := st.buildGrounder(cfg)
+	if untrustedGrounder == nil {
+		t.Fatal("未信任插件场景 buildGrounder 不应返回 nil")
+	}
+	untrustedOut := untrustedGrounder.Ground(context.Background(), "测试")
+	if len(untrustedOut.Results) != 0 || strings.Contains(untrustedOut.ContextText, "https://custom.example.test/demo") {
+		t.Fatalf("未信任插件不应被挂载: %+v", untrustedOut)
+	}
+
+	// 信任并启用后：buildGrounder 自动挂载外部插件并返回其自定义 URL 与来源名。
+	st.SetPluginTrustAndEnable("demo-searcher", true, true)
+	if st.ErrorBanner != "" {
+		t.Fatalf("SetPluginTrustAndEnable 出错: %s", st.ErrorBanner)
+	}
+	trustedGrounder := st.buildGrounder(cfg)
+	if trustedGrounder == nil {
+		t.Fatal("信任并启用后 buildGrounder 不应返回 nil")
+	}
+	out := trustedGrounder.Ground(context.Background(), "测试")
+	if len(out.Warnings) != 0 {
+		t.Fatalf("外部搜索插件调用出现告警: %+v", out.Warnings)
+	}
+	if len(out.Results) != 1 {
+		t.Fatalf("外部搜索插件结果数 = %d, want 1: %+v", len(out.Results), out)
+	}
+	if out.Results[0].URL != "https://custom.example.test/demo" {
+		t.Fatalf("结果 URL = %q, want 外部插件自定义 URL", out.Results[0].URL)
+	}
+	if out.Results[0].Source != "demo-searcher" || out.Provider != "demo-searcher" {
+		t.Fatalf("来源名不符: result=%q provider=%q", out.Results[0].Source, out.Provider)
+	}
+	if len(out.Citations) != 1 || out.Citations[0].URL != "https://custom.example.test/demo" {
+		t.Fatalf("引用未包含外部插件自定义 URL: %+v", out.Citations)
+	}
+	if !strings.Contains(out.ContextText, "https://custom.example.test/demo") {
+		t.Fatalf("上下文文本未包含外部插件自定义 URL: %s", out.ContextText)
 	}
 }

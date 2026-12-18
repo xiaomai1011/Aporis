@@ -23,15 +23,16 @@ const (
 
 // RulePack 描述一套可导入导出的教学风格与护栏规则包。
 type RulePack struct {
-	ID                  string      `json:"id"`
-	Name                string      `json:"name"`
-	Description         string      `json:"description"`
-	Author              string      `json:"author"`
-	Builtin             bool        `json:"builtin"`
-	StyleDirectives     string      `json:"style_directives"`
-	GuardPreset         GuardPreset `json:"guard_preset"`
-	PassThreshold       float64     `json:"pass_threshold"`
-	EnableSemanticCheck bool        `json:"enable_semantic_check"`
+	ID                   string      `json:"id"`
+	Name                 string      `json:"name"`
+	Description          string      `json:"description"`
+	Author               string      `json:"author"`
+	Builtin              bool        `json:"builtin"`
+	StyleDirectives      string      `json:"style_directives"`
+	GuardPreset          GuardPreset `json:"guard_preset"`
+	PassThreshold        float64     `json:"pass_threshold"`
+	EnableSemanticCheck  bool        `json:"enable_semantic_check"`
+	WeaknessNoteTemplate string      `json:"weakness_note_template,omitempty"`
 }
 
 // BuiltinRulePacks 返回内置官方教学风格规则包的副本。
@@ -128,16 +129,58 @@ func FormatRulePackYAML(p RulePack) string {
 	writeKV("guard_preset", string(p.GuardPreset))
 	writeKV("pass_threshold", strconv.FormatFloat(p.PassThreshold, 'g', -1, 64))
 	writeKV("enable_semantic_check", strconv.FormatBool(p.EnableSemanticCheck))
-	directives := strings.TrimRight(strings.ReplaceAll(p.StyleDirectives, "\r\n", "\n"), "\n")
-	if directives == "" {
-		writeKV("style_directives", "")
-		return b.String()
+	writeBlock := func(key, value string) {
+		value = strings.TrimRight(strings.ReplaceAll(value, "\r\n", "\n"), "\n")
+		if value == "" {
+			writeKV(key, "")
+			return
+		}
+		b.WriteString(key + ": |\n")
+		for _, line := range strings.Split(value, "\n") {
+			b.WriteString("  " + line + "\n")
+		}
 	}
-	b.WriteString("style_directives: |\n")
-	for _, line := range strings.Split(directives, "\n") {
-		b.WriteString("  " + line + "\n")
+	writeBlock("style_directives", p.StyleDirectives)
+	if strings.TrimSpace(p.WeaknessNoteTemplate) != "" {
+		writeBlock("weakness_note_template", p.WeaknessNoteTemplate)
 	}
 	return b.String()
+}
+
+// parseRulePackBlockScalar 解析块标量值，返回内容与块结束后的行下标。
+func parseRulePackBlockScalar(lines []string, startIdx int, val string) (string, int) {
+	if val != "|" && val != "|-" && val != ">" && val != ">-" {
+		return unquoteValue(val), startIdx
+	}
+	i := startIdx
+	var block []string
+	for i+1 < len(lines) {
+		next := lines[i+1]
+		if strings.TrimSpace(next) != "" && !strings.HasPrefix(next, " ") && !strings.HasPrefix(next, "\t") {
+			break
+		}
+		block = append(block, next)
+		i++
+	}
+	indent := -1
+	for _, bl := range block {
+		if strings.TrimSpace(bl) == "" {
+			continue
+		}
+		n := len(bl) - len(strings.TrimLeft(bl, " \t"))
+		if indent < 0 || n < indent {
+			indent = n
+		}
+	}
+	if indent < 0 {
+		indent = 0
+	}
+	for j, bl := range block {
+		if len(bl) >= indent {
+			block[j] = bl[indent:]
+		}
+	}
+	return strings.TrimRight(strings.Join(block, "\n"), "\n"), i
 }
 
 func unquoteValue(s string) string {
@@ -176,38 +219,9 @@ func ParseRulePack(data []byte) (RulePack, error) {
 			key, val = strings.TrimSpace(key), strings.TrimSpace(val)
 			switch key {
 			case "style_directives":
-				if val == "|" || val == "|-" || val == ">" || val == ">-" {
-					var block []string
-					for i+1 < len(lines) {
-						next := lines[i+1]
-						if strings.TrimSpace(next) != "" && !strings.HasPrefix(next, " ") && !strings.HasPrefix(next, "\t") {
-							break
-						}
-						block = append(block, next)
-						i++
-					}
-					indent := -1
-					for _, bl := range block {
-						if strings.TrimSpace(bl) == "" {
-							continue
-						}
-						n := len(bl) - len(strings.TrimLeft(bl, " \t"))
-						if indent < 0 || n < indent {
-							indent = n
-						}
-					}
-					if indent < 0 {
-						indent = 0
-					}
-					for j, bl := range block {
-						if len(bl) >= indent {
-							block[j] = bl[indent:]
-						}
-					}
-					p.StyleDirectives = strings.TrimRight(strings.Join(block, "\n"), "\n")
-				} else {
-					p.StyleDirectives = unquoteValue(val)
-				}
+				p.StyleDirectives, i = parseRulePackBlockScalar(lines, i, val)
+			case "weakness_note_template":
+				p.WeaknessNoteTemplate, i = parseRulePackBlockScalar(lines, i, val)
 			case "id":
 				p.ID = unquoteValue(val)
 			case "name":

@@ -148,7 +148,7 @@ func (t *Tutor) syncSessionDoc(sessionID string) (string, error) {
 	if t.cfg.NotesDir == "" || strings.TrimSpace(sessionID) == "" {
 		return "", nil
 	}
-	path, err := t.cfg.Store.SyncSessionWeaknessDoc(t.cfg.NotesDir, sessionID)
+	path, err := t.cfg.Store.SyncSessionWeaknessDocWithTemplate(t.cfg.NotesDir, sessionID, t.cfg.WeaknessNoteTemplate)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}

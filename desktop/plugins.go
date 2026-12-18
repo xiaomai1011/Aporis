@@ -115,6 +115,9 @@ func (s *AppState) pluginsPackCard(c *ui.Context, t *ui.Theme, pack plugin.RuleP
 				ui.Badge(c, "自定义")
 			}
 			ui.Badge(c, "护栏 · "+pluginsPresetLabel(string(pack.GuardPreset)))
+			if strings.TrimSpace(pack.WeaknessNoteTemplate) != "" {
+				ui.Badge(c, "自定义盲区模板")
+			}
 			if isActive {
 				ui.Badge(c, "当前使用中")
 			}
@@ -244,6 +247,11 @@ func (s *AppState) pluginsCustomSection(c *ui.Context, t *ui.Theme) {
 			ui.TextArea(c, &s.CustomPackDirectives).Height(140).FillWidth().
 				Placeholder("例如：每次只提出一个具体问题；我答错时不直接纠正，先反问我的依据；只有在我连续两次卡壳后才给最小提示。")
 		}).Description("这段指令会与 agent.md 一起约束导师的出题、提示与追问方式。")
+
+		ui.Field(c, "盲区笔记 Markdown 模板（可选）", func() {
+			ui.TextArea(c, &s.CustomPackWeaknessTemplate).Height(96).FillWidth().
+				Placeholder("留空使用默认盲区 Markdown 格式。支持 Go 模板变量：{{.Title}} / {{.Subject}} / {{range .Items}}{{.Title}} {{.Reason}} {{.Notes}}{{end}}")
+		}).Description("自定义该规则包导出到本地笔记目录的盲区文档排版，保存时自动校验模板语法。")
 
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
 			ui.Text(c, "保存后可用「导出分享」生成 .yaml/.json 规则包，发给同伴一键导入。").

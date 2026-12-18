@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/xiaomai1011/pedagogy-harness/core/grounding"
 	"github.com/xiaomai1011/pedagogy-harness/core/ingest"
 	"github.com/xiaomai1011/pedagogy-harness/core/llm"
 	"github.com/xiaomai1011/pedagogy-harness/core/memory"
@@ -118,6 +119,9 @@ func (e *Extractor) Extract(ctx context.Context, in *ingest.Result, opts Extract
 	subject := resolveSubject(opts.SubjectHint, raw.Subject, in.Source.Subject)
 	points := buildPoints(in, raw.KnowledgePoints, subject, chunks, opts, &warnings)
 	cards, cardIdx := buildQuickRefCards(in, raw.QuickRefCards, points, subject, chunks, opts, &warnings)
+	if opts.Grounder != nil && shouldGroundQuickRef(in, chunks, opts.WebGroundingMode) {
+		groundQuickRefCards(ctx, opts.Grounder, cards, subject, &warnings)
+	}
 
 	src := in.Source
 	src.Subject = subject
@@ -229,6 +233,10 @@ func (e *Extractor) ExtractAndSave(ctx context.Context, store *memory.Store, in 
 			card.Citations = []memory.Citation{{SourceID: savedSrc.ID, Label: savedSrc.Title}}
 		}
 		for j := range card.Citations {
+			// 仅回填本地原文引用；外部网页引用保留 URL 与空 SourceID。
+			if strings.TrimSpace(card.Citations[j].URL) != "" {
+				continue
+			}
 			card.Citations[j].SourceID = savedSrc.ID
 			if card.Citations[j].Label == "" {
 				card.Citations[j].Label = savedSrc.Title
@@ -248,6 +256,70 @@ func sortedChunks(chunks []memory.Chunk) []memory.Chunk {
 	copy(out, chunks)
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Seq < out[j].Seq })
 	return out
+}
+
+// shouldGroundQuickRef 判断是否应为速查卡触发按需联网查证。
+func shouldGroundQuickRef(in *ingest.Result, chunks []memory.Chunk, mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "off":
+		return false
+	case "always":
+		return true
+	}
+	// "" / "auto"（以及未知值）按启发式：图片素材或精简短资料触发。
+	if in != nil && in.Image != nil {
+		return true
+	}
+	total := 0
+	for _, ch := range chunks {
+		total += utf8.RuneCountInString(ch.Content)
+	}
+	return total < 600
+}
+
+const maxGroundedQuickRefCards = 3
+
+// groundQuickRefCards 为前 maxGroundedQuickRefCards 张速查卡按需联网查证并追加网页引用。
+func groundQuickRefCards(ctx context.Context, g *grounding.Grounder, cards []memory.QuickRefCard, subject string, warnings *[]string) {
+	seenWarn := map[string]bool{}
+	limit := len(cards)
+	if limit > maxGroundedQuickRefCards {
+		limit = maxGroundedQuickRefCards
+	}
+	for i := 0; i < limit; i++ {
+		query := strings.TrimSpace(cards[i].Title + " " + subject)
+		if query == "" {
+			continue
+		}
+		outcome := g.Ground(ctx, query)
+		for _, w := range outcome.Warnings {
+			w = strings.TrimSpace(w)
+			if w == "" || seenWarn[w] {
+				continue
+			}
+			seenWarn[w] = true
+			*warnings = append(*warnings, w)
+		}
+		seenURL := map[string]bool{}
+		for _, c := range cards[i].Citations {
+			if u := strings.TrimSpace(c.URL); u != "" {
+				seenURL[u] = true
+			}
+		}
+		for _, c := range outcome.Citations {
+			url := strings.TrimSpace(c.URL)
+			if url == "" || seenURL[url] {
+				continue
+			}
+			seenURL[url] = true
+			cards[i].Citations = append(cards[i].Citations, memory.Citation{
+				Label:    c.Label,
+				URL:      url,
+				Locator:  "联网参考",
+				SourceID: "",
+			})
+		}
+	}
 }
 
 func effectiveSeq(ch memory.Chunk, idx int) int {

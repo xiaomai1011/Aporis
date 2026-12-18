@@ -22,19 +22,20 @@ const maxRecentTraces = 50
 
 // Config 是 Harness 顶层门面的装配参数。
 type Config struct {
-	DBPath           string
-	Store            *memory.Store
-	Provider         llm.Provider
-	SemanticProvider llm.Provider
-	AgentSpecPath    string
-	AgentSpec        string
-	StyleDirectives  string
-	NotesDir         string
-	GuardConfig      *guardrail.Config
-	Grounding        grounding.Config
-	Grounder         *grounding.Grounder
-	Budget           hctx.Budget
-	PassThreshold    float64
+	DBPath               string
+	Store                *memory.Store
+	Provider             llm.Provider
+	SemanticProvider     llm.Provider
+	AgentSpecPath        string
+	AgentSpec            string
+	StyleDirectives      string
+	WeaknessNoteTemplate string
+	NotesDir             string
+	GuardConfig          *guardrail.Config
+	Grounding            grounding.Config
+	Grounder             *grounding.Grounder
+	Budget               hctx.Budget
+	PassThreshold        float64
 }
 
 // Trace 是请求级「Harness 透视」记录。
@@ -61,6 +62,7 @@ type Harness struct {
 	extractor  *knowledge.Extractor
 	agentSpec  string
 	notesDir   string
+	grounder   *grounding.Grounder
 
 	mu     sync.Mutex
 	traces []Trace
@@ -112,22 +114,24 @@ func NewHarness(cfg Config) (*Harness, error) {
 	}
 
 	tutor, err := pedagogy.NewTutor(pedagogy.TutorConfig{
-		Provider:        cfg.Provider,
-		Store:           h.store,
-		Assembler:       hctx.NewAssembler(),
-		Guard:           guard,
-		Grounder:        grounder,
-		AgentSpec:       h.agentSpec,
-		StyleDirectives: cfg.StyleDirectives,
-		NotesDir:        h.notesDir,
-		Budget:          cfg.Budget,
-		PassThreshold:   cfg.PassThreshold,
+		Provider:             cfg.Provider,
+		Store:                h.store,
+		Assembler:            hctx.NewAssembler(),
+		Guard:                guard,
+		Grounder:             grounder,
+		AgentSpec:            h.agentSpec,
+		StyleDirectives:      cfg.StyleDirectives,
+		WeaknessNoteTemplate: cfg.WeaknessNoteTemplate,
+		NotesDir:             h.notesDir,
+		Budget:               cfg.Budget,
+		PassThreshold:        cfg.PassThreshold,
 	})
 	if err != nil {
 		h.cleanupOwned()
 		return nil, err
 	}
 	h.tutor = tutor
+	h.grounder = grounder
 	h.extractor = knowledge.NewExtractor(cfg.Provider)
 	return h, nil
 }
@@ -153,6 +157,9 @@ func (h *Harness) Store() *memory.Store { return h.store }
 func (h *Harness) finishImport(ctx context.Context, in *ingest.Result, opts knowledge.ExtractOptions) (ImportOutcome, error) {
 	if strings.TrimSpace(opts.AgentSpec) == "" {
 		opts.AgentSpec = h.agentSpec
+	}
+	if opts.Grounder == nil && h.grounder != nil {
+		opts.Grounder = h.grounder
 	}
 	out := ImportOutcome{Ingest: in}
 	extraction, err := h.extractor.ExtractAndSave(ctx, h.store, in, opts)

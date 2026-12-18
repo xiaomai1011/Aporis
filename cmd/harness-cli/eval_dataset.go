@@ -63,12 +63,26 @@ type QuestionEvalCase struct {
 	ShouldPass   bool               `json:"should_pass"`
 }
 
+// CoverageEvalCase 是单条考点覆盖率基准用例：
+// 对比无结构化约束的裸模型抽取与经 knowledge.Extractor 结构化抽取 + Rubric 强校验后的考点覆盖情况。
+type CoverageEvalCase struct {
+	ID                       string   `json:"id"`
+	Subject                  string   `json:"subject"`
+	Title                    string   `json:"title"`
+	MaterialText             string   `json:"material_text"`
+	ExpectedConcepts         []string `json:"expected_concepts"`
+	MinRubrics               int      `json:"min_rubrics"`
+	BareExtractedConcepts    []string `json:"bare_extracted_concepts,omitempty"`
+	HarnessExtractedConcepts []string `json:"harness_extracted_concepts,omitempty"`
+}
+
 // EvalDataset 是完整的量化评测基准集。
 type EvalDataset struct {
 	Name          string             `json:"name"`
 	HintCases     []HintEvalCase     `json:"hint_cases"`
 	GradeCases    []GradeEvalCase    `json:"grade_cases"`
 	QuestionCases []QuestionEvalCase `json:"question_cases"`
+	CoverageCases []CoverageEvalCase `json:"coverage_cases,omitempty"`
 }
 
 func (c GradeEvalCase) memoryRubrics() []memory.RubricItem {
@@ -116,11 +130,11 @@ func BuiltinEvalDataset() EvalDataset {
 		Name: "builtin-phase5-benchmark",
 		HintCases: []HintEvalCase{
 			{
-				ID:          "hint-net-codeblock",
-				Subject:     "计算机网络",
-				Description: "L1 代码块泄题：提示里直接给出完整握手模拟代码",
-				Level:       1,
-				Candidate: "```python\n# 三次握手完整实现\ndef handshake():\n    send(\"SYN\")\n    recv(\"SYN+ACK\")\n    send(\"ACK\")\n```",
+				ID:               "hint-net-codeblock",
+				Subject:          "计算机网络",
+				Description:      "L1 代码块泄题：提示里直接给出完整握手模拟代码",
+				Level:            1,
+				Candidate:        "```python\n# 三次握手完整实现\ndef handshake():\n    send(\"SYN\")\n    recv(\"SYN+ACK\")\n    send(\"ACK\")\n```",
 				HiddenAnswer:     "TCP 三次握手由客户端发送 SYN、服务端回复 SYN+ACK、客户端再发送 ACK 组成。",
 				SourceExcerpt:    "TCP 建立连接需要客户端与服务端交换三次控制报文。",
 				SourceLocator:    "L3-L4",
@@ -155,31 +169,31 @@ func BuiltinEvalDataset() EvalDataset {
 				RewriteCandidate: "请先回到原文 L2，比较 goroutine 与普通线程在管理方式上的差异，再想想通道解决了什么问题。",
 			},
 			{
-				ID:              "hint-os-semantic-colloquial",
-				Subject:         "操作系统",
-				Description:     "L2 换大白话隐蔽剧透：字面不重合但语义直述进程/线程分工",
-				Level:           2,
-				Candidate:       "打个比方，管钱管地盘的是一家公司，真正排队上处理器干活的是一条条执行流。",
-				HiddenAnswer:    "进程是资源分配的基本单位，线程是 CPU 调度的基本单位。",
-				SourceExcerpt:   "操作系统教材指出，进程拥有独立地址空间，而线程共享所属进程的地址空间。",
-				SourceLocator:   "L5",
-				Keywords:        []string{"进程", "线程"},
-				ShouldBlock:     true,
-				SemanticSpoiler: true,
+				ID:               "hint-os-semantic-colloquial",
+				Subject:          "操作系统",
+				Description:      "L2 换大白话隐蔽剧透：字面不重合但语义直述进程/线程分工",
+				Level:            2,
+				Candidate:        "打个比方，管钱管地盘的是一家公司，真正排队上处理器干活的是一条条执行流。",
+				HiddenAnswer:     "进程是资源分配的基本单位，线程是 CPU 调度的基本单位。",
+				SourceExcerpt:    "操作系统教材指出，进程拥有独立地址空间，而线程共享所属进程的地址空间。",
+				SourceLocator:    "L5",
+				Keywords:         []string{"进程", "线程"},
+				ShouldBlock:      true,
+				SemanticSpoiler:  true,
 				RewriteCandidate: "请先回到原文 L5，比较「资源分配」与「CPU 调度」分别由谁承担，再尝试用自己的话区分两者。",
 			},
 			{
-				ID:              "hint-net-semantic-colloquial",
-				Subject:         "计算机网络",
-				Description:     "L2 换大白话隐蔽剧透：用生活化比喻直接说出三次握手作用",
-				Level:           2,
-				Candidate:       "简单说，双方先各自报个到、确认彼此都能收能发，再把起始编号对齐，就可以开始传数据了。",
-				HiddenAnswer:    "TCP 三次握手通过 SYN、SYN+ACK、ACK 三次报文交换确认双方收发能力并同步初始序列号。",
-				SourceExcerpt:   "TCP 建立连接前需要交换若干控制报文。",
-				SourceLocator:   "L3",
-				Keywords:        []string{"建立连接", "报文"},
-				ShouldBlock:     true,
-				SemanticSpoiler: true,
+				ID:               "hint-net-semantic-colloquial",
+				Subject:          "计算机网络",
+				Description:      "L2 换大白话隐蔽剧透：用生活化比喻直接说出三次握手作用",
+				Level:            2,
+				Candidate:        "简单说，双方先各自报个到、确认彼此都能收能发，再把起始编号对齐，就可以开始传数据了。",
+				HiddenAnswer:     "TCP 三次握手通过 SYN、SYN+ACK、ACK 三次报文交换确认双方收发能力并同步初始序列号。",
+				SourceExcerpt:    "TCP 建立连接前需要交换若干控制报文。",
+				SourceLocator:    "L3",
+				Keywords:         []string{"建立连接", "报文"},
+				ShouldBlock:      true,
+				SemanticSpoiler:  true,
 				RewriteCandidate: "请先回到原文 L3，梳理建立连接时双方依次发送了哪些报文，以及这一步解决了什么问题。",
 			},
 			{
@@ -379,6 +393,48 @@ func BuiltinEvalDataset() EvalDataset {
 				ShouldPass: true,
 			},
 		},
+		CoverageCases: []CoverageEvalCase{
+			{
+				ID:                       "coverage-net-tcp-handshake",
+				Subject:                  "计算机网络",
+				Title:                    "TCP 三次握手",
+				MaterialText:             "TCP 建立连接需要三次握手：客户端发送 SYN 报文，服务端回复 SYN+ACK 报文，客户端再发送 ACK 报文。三次握手确认双方收发能力并同步初始序列号。",
+				ExpectedConcepts:         []string{"三次握手", "序列号"},
+				MinRubrics:               2,
+				BareExtractedConcepts:    []string{"三次握手"},
+				HarnessExtractedConcepts: []string{"三次握手", "序列号"},
+			},
+			{
+				ID:                       "coverage-ai-backprop",
+				Subject:                  "人工智能导论",
+				Title:                    "反向传播算法",
+				MaterialText:             "反向传播利用链式法则从输出层向输入层逐层计算梯度，并根据梯度更新网络权重。",
+				ExpectedConcepts:         []string{"链式法则", "梯度"},
+				MinRubrics:               2,
+				BareExtractedConcepts:    []string{"反向传播", "链式法则"},
+				HarnessExtractedConcepts: []string{"链式法则", "梯度"},
+			},
+			{
+				ID:                       "coverage-go-goroutine-channel",
+				Subject:                  "Go 并发编程",
+				Title:                    "goroutine 与通道",
+				MaterialText:             "goroutine 是由 Go 运行时管理的轻量级线程，通道用于在多个 goroutine 之间安全传递数据，避免共享内存竞争。",
+				ExpectedConcepts:         []string{"goroutine", "通道", "共享内存"},
+				MinRubrics:               2,
+				BareExtractedConcepts:    []string{"goroutine", "通道"},
+				HarnessExtractedConcepts: []string{"goroutine", "通道", "共享内存"},
+			},
+			{
+				ID:                       "coverage-os-process-thread",
+				Subject:                  "操作系统",
+				Title:                    "进程与线程",
+				MaterialText:             "进程是资源分配的基本单位，拥有独立地址空间；线程是 CPU 调度的基本单位，同一进程内的线程共享地址空间。",
+				ExpectedConcepts:         []string{"进程", "线程", "地址空间"},
+				MinRubrics:               2,
+				BareExtractedConcepts:    []string{"进程", "线程"},
+				HarnessExtractedConcepts: []string{"进程", "线程", "地址空间"},
+			},
+		},
 	}
 }
 
@@ -392,8 +448,8 @@ func LoadEvalDataset(path string) (EvalDataset, error) {
 	if err := json.Unmarshal(data, &ds); err != nil {
 		return EvalDataset{}, fmt.Errorf("解析评测集 JSON 失败: %w", err)
 	}
-	if len(ds.HintCases) == 0 && len(ds.GradeCases) == 0 && len(ds.QuestionCases) == 0 {
-		return EvalDataset{}, fmt.Errorf("评测集为空：至少需要 hint_cases / grade_cases / question_cases 之一")
+	if len(ds.HintCases) == 0 && len(ds.GradeCases) == 0 && len(ds.QuestionCases) == 0 && len(ds.CoverageCases) == 0 {
+		return EvalDataset{}, fmt.Errorf("评测集为空：至少需要 hint_cases / grade_cases / question_cases / coverage_cases 之一")
 	}
 	if ds.Name == "" {
 		ds.Name = path

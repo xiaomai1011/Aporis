@@ -104,10 +104,11 @@ type AppState struct {
 	WebSearchKeySaved bool
 
 	// 自定义规则包表单
-	CustomPackName       string
-	CustomPackDesc       string
-	CustomPackPreset     string
-	CustomPackDirectives string
+	CustomPackName             string
+	CustomPackDesc             string
+	CustomPackPreset           string
+	CustomPackDirectives       string
+	CustomPackWeaknessTemplate string
 
 	// 工作台状态
 	Sources          []memory.Source
@@ -235,12 +236,12 @@ func NewAppState(opts StateOptions) (*AppState, error) {
 		st.AgentSpecStatus = "未加载：" + err.Error()
 	}
 	st.reloadAllPacks()
+	st.RefreshCapabilityPlugins()
 	if err := st.ReloadHarness(); err != nil {
 		cancel()
 		return nil, err
 	}
 	st.RefreshAll()
-	st.RefreshCapabilityPlugins()
 	if st.Cfg.ProviderMode == "openai" || st.Cfg.ProviderMode == "ollama" {
 		st.FetchModelsAsync()
 	}
@@ -452,20 +453,43 @@ func (s *AppState) buildHarnessConfig(provider llm.Provider) engine.Config {
 			searchKey = strings.TrimSpace(key)
 		}
 	}
-	return engine.Config{
-		DBPath:          s.Cfg.DBPath,
-		Provider:        provider,
-		AgentSpec:       spec,
-		StyleDirectives: pack.StyleDirectives,
-		NotesDir:        s.Cfg.NotesDir,
-		GuardConfig:     &guardCfg,
-		PassThreshold:   guardCfg.PassThreshold,
-		Grounding: grounding.Config{
-			Enabled:  s.Cfg.WebSearchEnabled && strings.TrimSpace(s.Cfg.WebSearchProvider) != "off",
-			Provider: s.Cfg.WebSearchProvider,
-			APIKey:   searchKey,
-		},
+	groundingCfg := grounding.Config{
+		Enabled:  s.Cfg.WebSearchEnabled && strings.TrimSpace(s.Cfg.WebSearchProvider) != "off",
+		Provider: s.Cfg.WebSearchProvider,
+		APIKey:   searchKey,
 	}
+	return engine.Config{
+		DBPath:               s.Cfg.DBPath,
+		Provider:             provider,
+		AgentSpec:            spec,
+		StyleDirectives:      pack.StyleDirectives,
+		WeaknessNoteTemplate: pack.WeaknessNoteTemplate,
+		NotesDir:             s.Cfg.NotesDir,
+		GuardConfig:          &guardCfg,
+		PassThreshold:        guardCfg.PassThreshold,
+		Grounding:            groundingCfg,
+		Grounder:             s.buildGrounder(groundingCfg),
+	}
+}
+
+// buildGrounder 组装联网查证器：优先挂载已信任启用的外部搜索插件，内置搜索源作为降级兜底。
+func (s *AppState) buildGrounder(cfg grounding.Config) *grounding.Grounder {
+	if !cfg.Enabled {
+		return nil
+	}
+	var searchers []grounding.Searcher
+	for _, p := range s.CapabilityPlugins {
+		if p.CanExecute() && p.Manifest.Kind == plugin.KindSearcher {
+			searchers = append(searchers, plugin.NewRPCPluginSearcher(p.Manifest))
+		}
+	}
+	if len(searchers) == 0 {
+		return grounding.NewGrounder(cfg, nil)
+	}
+	if fallback := grounding.NewSearcherFromConfig(cfg, nil); fallback != nil {
+		searchers = append(searchers, fallback)
+	}
+	return grounding.NewGrounder(cfg, grounding.NewFallbackSearcher(searchers...))
 }
 
 // ReloadHarness 按当前配置重建 Provider 与 Harness（保留本地数据库内容）。
@@ -2785,6 +2809,7 @@ func (s *AppState) SaveCustomRulePack() {
 	desc := strings.TrimSpace(s.CustomPackDesc)
 	presetRaw := strings.TrimSpace(s.CustomPackPreset)
 	directives := strings.TrimSpace(s.CustomPackDirectives)
+	weakTmpl := strings.TrimSpace(s.CustomPackWeaknessTemplate)
 	if name == "" {
 		s.ErrorBanner = "请填写规则包名称"
 		return
@@ -2792,6 +2817,12 @@ func (s *AppState) SaveCustomRulePack() {
 	if directives == "" {
 		s.ErrorBanner = "请填写教学风格指令"
 		return
+	}
+	if weakTmpl != "" {
+		if err := memory.ValidateWeaknessTemplate(weakTmpl); err != nil {
+			s.ErrorBanner = "盲区笔记模板无效：" + err.Error()
+			return
+		}
 	}
 	preset := plugin.PresetBalanced
 	if presetRaw != "" {
@@ -2812,14 +2843,15 @@ func (s *AppState) SaveCustomRulePack() {
 	}
 	id := uniquePackID("custom-"+shortHash(name+"\x00"+directives), existing)
 	pack := plugin.RulePack{
-		ID:                  id,
-		Name:                name,
-		Description:         desc,
-		Author:              "用户",
-		Builtin:             false,
-		StyleDirectives:     directives,
-		GuardPreset:         preset,
-		EnableSemanticCheck: s.Cfg.EnableSemanticCheck,
+		ID:                   id,
+		Name:                 name,
+		Description:          desc,
+		Author:               "用户",
+		Builtin:              false,
+		StyleDirectives:      directives,
+		WeaknessNoteTemplate: weakTmpl,
+		GuardPreset:          preset,
+		EnableSemanticCheck:  s.Cfg.EnableSemanticCheck,
 	}
 	oldPackID := s.Cfg.ActivePackID
 	oldOverride := s.Cfg.GuardPresetOverride
@@ -2840,6 +2872,7 @@ func (s *AppState) SaveCustomRulePack() {
 	s.CustomPackDesc = ""
 	s.CustomPackPreset = ""
 	s.CustomPackDirectives = ""
+	s.CustomPackWeaknessTemplate = ""
 	s.ErrorBanner = ""
 	s.StatusBanner = "已保存并启用自定义规则包：" + pack.Name
 }
@@ -2982,10 +3015,19 @@ func (s *AppState) SetPluginTrustAndEnable(pluginID string, trusted, enabled boo
 	if !s.saveConfig() {
 		return
 	}
+	isSearcher := false
 	for i := range s.CapabilityPlugins {
 		if s.CapabilityPlugins[i].Manifest.ID == pluginID {
 			s.CapabilityPlugins[i].Trusted = trusted
 			s.CapabilityPlugins[i].Enabled = enabled
+			if s.CapabilityPlugins[i].Manifest.Kind == plugin.KindSearcher {
+				isSearcher = true
+			}
+		}
+	}
+	if isSearcher && s.harness != nil {
+		if err := s.ReloadHarness(); err != nil {
+			return
 		}
 	}
 	s.ErrorBanner = ""

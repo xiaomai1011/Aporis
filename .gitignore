@@ -21,22 +21,6 @@ secrets/
 *.db
 *.log
 data/
-port.txt
-
-# 导出与旧版未跟踪备份（防误提交）
-docs/exports/
-docs/G1_*
-docs/G2_*
-docs/G3_*
-docs/交接_*
-
-# Python 旧原型缓存（仅防误提交）
-__pycache__/
-*.py[cod]
-*$py.class
-.venv/
-venv/
-.pytest_cache/
 
 # 编辑器、工具缓存与系统文件
 .idea/
