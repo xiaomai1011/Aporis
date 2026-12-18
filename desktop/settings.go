@@ -15,6 +15,7 @@ func (s *AppState) viewSettings(c *ui.Context) {
 	ui.Scroll(c).Fill().Padding(20).Children(func() {
 		ui.Column(c).FillWidth().MaxWidth(1040).Gap(18).Children(func() {
 			s.settingsModelSection(c, t)
+			s.settingsGroundingSection(c, t)
 			s.settingsLocalSection(c, t)
 			s.settingsAgentSpecSection(c, t)
 		})
@@ -198,7 +199,63 @@ func settingsProviderModeHint(mode string) string {
 	}
 }
 
-// ---------- 区块 2：本地数据与外观设置 ----------
+// ---------- 区块 2：联网查证（防幻觉） ----------
+
+func (s *AppState) settingsGroundingSection(c *ui.Context, t *ui.Theme) {
+	settingsSectionHeader(c, t,
+		"联网查证（防幻觉）",
+		"自由追问时先联网核实事实再作答；默认使用免费公开源，可选填搜索 Key 提升质量。",
+		nil)
+
+	settingsCard(c, t, func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+			ui.Column(c).Grow(1).Gap(4).Children(func() {
+				ui.Text(c, "自由追问默认启用联网查证").FontSize(14).Bold()
+				ui.Text(c, "开启后，自由追问与理论精讲会先检索再回答，并标注核实来源。").FontSize(12).TextColor(t.TextMuted)
+			})
+			ui.Switch(c, &s.Cfg.WebSearchEnabled).Label("自由追问默认启用联网查证")
+		})
+
+		ui.Divider(c)
+
+		ui.Field(c, "搜索源", func() {
+			settingsRadioGroup(c, s.Cfg.WebSearchProvider, []settingsRadioOption{
+				{"自动 auto（默认）", "auto"},
+				{"维基百科", "wikipedia"},
+				{"DuckDuckGo", "duckduckgo"},
+				{"Tavily", "tavily"},
+				{"博查", "bocha"},
+				{"关闭", "off"},
+			}, func(v string) {
+				s.Cfg.WebSearchProvider = v
+			})
+		}).Description("auto 模式下有搜索 Key 时优先 Tavily，无 Key 时自动使用免费的 Wikipedia / DuckDuckGo 核实事实")
+
+		ui.Divider(c)
+
+		// 搜索 Key：只写系统凭据管理器，绝不入库。
+		ui.Field(c, "搜索 API Key（可选）", func() {
+			ui.TextInput(c, &s.WebSearchKeyInput).Password().FillWidth().
+				Placeholder("留空使用免费公开源；填 Tavily / 博查 Key 将加密存系统凭据")
+		})
+
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Wrap().Children(func() {
+			if s.WebSearchKeySaved {
+				ui.Text(c, "已安全保存").FontSize(12).TextColor(t.Success).Grow(1)
+			} else {
+				ui.Text(c, "尚未保存搜索 Key（留空即可使用免费公开源）").
+					FontSize(12).TextColor(t.TextMuted).Grow(1)
+			}
+			if ui.Button(c, "清除搜索密钥").Clicked() {
+				s.ClearWebSearchKey()
+			}
+		})
+
+		ui.Text(c, "改动统一通过下方「保存并生效设置」按钮生效。").FontSize(12).TextColor(t.TextMuted)
+	})
+}
+
+// ---------- 区块 3：本地数据与外观设置 ----------
 
 func (s *AppState) settingsLocalSection(c *ui.Context, t *ui.Theme) {
 	settingsSectionHeader(c, t,
@@ -241,7 +298,7 @@ func (s *AppState) settingsLocalSection(c *ui.Context, t *ui.Theme) {
 	})
 }
 
-// ---------- 区块 3：agent.md 行为规范编辑器 ----------
+// ---------- 区块 4：agent.md 行为规范编辑器 ----------
 
 func (s *AppState) settingsAgentSpecSection(c *ui.Context, t *ui.Theme) {
 	settingsSectionHeader(c, t,
@@ -304,6 +361,22 @@ func settingsChoiceButton(c *ui.Context, label, value, current string, apply fun
 	if ui.Button(c, label).Clicked() {
 		apply(value)
 	}
+}
+
+// settingsRadioOption 描述单选组中的一项：显示标签 + 写入配置的值。
+type settingsRadioOption struct {
+	Label string
+	Value string
+}
+
+// settingsRadioGroup 渲染一组单选按钮：当前项以主按钮高亮，点击其余项写入配置。
+func settingsRadioGroup(c *ui.Context, current string, options []settingsRadioOption, apply func(value string)) {
+	cur := strings.ToLower(strings.TrimSpace(current))
+	ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
+		for _, opt := range options {
+			settingsChoiceButton(c, opt.Label, opt.Value, cur, apply)
+		}
+	})
 }
 
 func settingsOrDash(v string) string {

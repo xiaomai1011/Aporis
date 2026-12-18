@@ -25,6 +25,13 @@ const (
 // 它是视图自有的 UI 状态，不进入 AppState（controller.go 不允许改动）。
 var sidebarCollapsed bool
 
+// collapsedSources 记录左栏里被用户手动收起的资料 ID：true 表示收起（只留单行标题），
+// 未记录或 false 表示展开。默认展开，点击资料行首的 ▾/▸ 切换。
+var collapsedSources = map[string]bool{}
+
+// maxSidebarSessions 是选中资料下方会话切换条最多展示的最近会话数。
+const maxSidebarSessions = 4
+
 // navItem 是侧栏的一个板块入口。
 type navItem struct {
 	tab   string
@@ -254,10 +261,12 @@ func (s *AppState) sidebarMaterialTree(c *ui.Context, t *ui.Theme) {
 	})
 }
 
-// sidebarSourceRow 渲染一条紧凑资料单行；选中资料的正下方缩进列出它的考点清单。
+// sidebarSourceRow 渲染一条紧凑资料单行：行首折叠箭头 + 类型小标 + 标题，选中时行尾带「+新」。
+// 仅当该资料处于选中且展开态时，才在正下方缩进渲染会话切换条与考点清单。
 func (s *AppState) sidebarSourceRow(c *ui.Context, t *ui.Theme, src memory.Source) {
 	selected := src.ID == s.SelectedSourceID
-	row := ui.Row(c).Key("src:"+src.ID).FillWidth().Height(28).Padding(0, 8).Gap(8).
+	collapsed := collapsedSources[src.ID]
+	row := ui.Row(c).Key("src:"+src.ID).FillWidth().Height(28).Padding(0, 4).Gap(4).
 		AlignItems(ui.Center).Radius(7).Cursor(ui.CursorPointer).
 		OnClick(func() {
 			s.SelectSource(src.ID)
@@ -270,23 +279,73 @@ func (s *AppState) sidebarSourceRow(c *ui.Context, t *ui.Theme, src memory.Sourc
 		row.Background(t.SurfaceHover)
 	}
 	row.Children(func() {
+		// 行首折叠/展开箭头：选中资料切换收起与展开；未选中资料点击则先选中并展开。
+		arrow, tip := "▸", "展开资料"
+		if selected && !collapsed {
+			arrow, tip = "▾", "收起资料"
+		}
+		if s.ghostButton(c, t, arrow, tip, 20, false).Clicked() {
+			if selected {
+				collapsedSources[src.ID] = !collapsed
+			} else {
+				s.SelectSource(src.ID)
+				s.ActiveTab = TabWorkbench
+				collapsedSources[src.ID] = false
+			}
+		}
 		ui.Text(c, aporisSourceTypeLabel(src.SourceType)).FontSize(10).
 			TextColor(t.TextMuted).Shrink(0).SingleLine()
 		title := ui.Text(c, src.Title).FontSize(13).Grow(1).SingleLine()
 		if selected {
 			title.Bold()
+			if s.textButton(c, t, "+新", "为当前资料开启新对话", false).Clicked() {
+				s.StartNewSourceSession(src.ID)
+			}
 		}
 	})
 
-	if !selected {
+	if !selected || collapsed {
 		return
 	}
 	ui.Column(c).FillWidth().Padding(2, 0, 6, 10).Gap(1).Children(func() {
+		s.sidebarSessionStrip(c, t)
 		if len(s.KnowledgePoints) == 0 {
 			ui.Text(c, "这份资料还没有考点。").FontSize(11).TextColor(t.TextMuted).Padding(4, 8)
 		}
 		for _, kp := range s.KnowledgePoints {
 			s.sidebarKPRow(c, t, kp)
+		}
+	})
+}
+
+// sidebarSessionStrip 渲染选中资料下的紧凑会话切换条：只有多于一个会话时才出现，
+// 最多列出最近 maxSidebarSessions 个，当前活跃会话高亮。
+func (s *AppState) sidebarSessionStrip(c *ui.Context, t *ui.Theme) {
+	if len(s.SourceSessions) <= 1 {
+		return
+	}
+	ui.Row(c).FillWidth().Gap(4).Wrap().Padding(2, 4, 4, 4).AlignItems(ui.Center).Children(func() {
+		for i, sess := range s.SourceSessions {
+			if i >= maxSidebarSessions {
+				break
+			}
+			active := s.ActiveSession != nil && s.ActiveSession.ID == sess.ID
+			label := "对话 " + strconv.Itoa(i+1)
+			at := sess.UpdatedAt
+			if at.IsZero() {
+				at = sess.CreatedAt
+			}
+			if !at.IsZero() {
+				label = at.Format("15:04")
+			}
+			tip := "切换到该历史对话"
+			if title := strings.TrimSpace(sess.Title); title != "" {
+				tip = title
+			}
+			id := sess.ID
+			if s.textButton(c, t, label, tip, active).Clicked() {
+				s.SelectSession(id)
+			}
 		}
 	})
 }

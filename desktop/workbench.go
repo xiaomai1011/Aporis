@@ -158,6 +158,10 @@ func (s *AppState) wbStageHeader(c *ui.Context, t *ui.Theme, kp memory.Knowledge
 				wbPill(c, "独立作答", t.Success)
 			}
 
+			if s.textButton(c, t, "新对话", "为当前资料开启一条新对话（历史记录会保留）", false).
+				Disabled(s.Busy || s.SelectedSourceID == "").Clicked() {
+				s.StartNewSourceSession(s.SelectedSourceID)
+			}
 			if s.textButton(c, t, "出题", "生成或更换一道考察题", false).Disabled(locked).Clicked() {
 				s.AskQuestionAsync()
 			}
@@ -456,14 +460,42 @@ func (s *AppState) wbChatEmpty(c *ui.Context, t *ui.Theme) {
 	})
 }
 
+// wbExcerptPreview 截取引用片段的前 n 个字符（按字符而非字节），用于胶囊行预览。
+func wbExcerptPreview(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
+}
+
 // wbComposer 渲染底部 Lody 一体化悬浮输入坞：元信息条 + 圆角输入坞。
 func (s *AppState) wbComposer(c *ui.Context, t *ui.Theme) {
 	locked := s.Busy || s.SelectedKPID == ""
 	freeAsk := wbComposerMode == "freeask"
 
 	ui.Column(c).FillWidth().Shrink(0).AlignItems(ui.Center).Padding(0, 24, 16, 24).Gap(6).Children(func() {
-		// 上层单行元信息条：绝不折行。
+		// 上层单行元信息条：绝不折行。作答/闯关模式显示模型与 L1–L3 提示；
+		// 自由追问模式隐藏出题专属动作，改为联网核实开关与「收进盲区」。
 		ui.Row(c).FillWidth().MaxWidth(780).Gap(8).AlignItems(ui.Center).Children(func() {
+			if freeAsk {
+				ui.Text(c, "自由追问 · 理论与代码精讲（已关闭出题防剧透）").
+					FontSize(11).TextColor(t.TextMuted).Grow(1).SingleLine()
+
+				webLabel := "联网核实：关"
+				if s.EnableWebSearch {
+					webLabel = "联网核实：开"
+				}
+				if s.textButton(c, t, webLabel, "开启后自由追问会联网核实事实，降低幻觉", s.EnableWebSearch).Clicked() {
+					s.ToggleWebSearch()
+				}
+				if s.textButton(c, t, "收进盲区", "把当前自由追问的内容收进盲区", false).
+					Disabled(s.Busy).Clicked() {
+					s.SaveFreeAskWeaknessAsync()
+				}
+				return
+			}
+
 			meta := providerLabel(s.Cfg.ProviderMode) + " · " + s.Cfg.Model + " · " + s.ActiveRulePack().Name
 			ui.Text(c, meta).FontSize(11).TextColor(t.TextMuted).Grow(1).SingleLine()
 
@@ -518,20 +550,23 @@ func (s *AppState) wbComposer(c *ui.Context, t *ui.Theme) {
 				}
 			})
 
+			// 自由追问不设常驻的「追问片段」输入框：仅在确有引用片段时显示一条极简胶囊行。
 			if freeAsk {
-				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.TextInput(c, &s.FreeAskExcerpt).
-						Placeholder("追问片段（留空则使用原文选中内容）").Grow(1)
-					if ui.Button(c, "收进盲区").Disabled(s.Busy).Clicked() {
-						s.SaveFreeAskWeaknessAsync()
-					}
-				})
+				if excerpt := strings.TrimSpace(s.FreeAskExcerpt); excerpt != "" {
+					ui.Row(c).FillWidth().Height(26).Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, "引用片段："+wbExcerptPreview(excerpt, 32)+"…").
+							FontSize(11).TextColor(t.TextMuted).Grow(1).SingleLine()
+						if s.textButton(c, t, "×", "清除引用片段，改为无片段自由追问", false).Clicked() {
+							s.FreeAskExcerpt = ""
+						}
+					})
+				}
 			}
 
 			// 输入区：作答模式绑定答案，自由追问模式绑定问题。
 			if freeAsk {
 				question := ui.TextArea(c, &s.FreeAskQuestion).
-					Placeholder("针对该片段提问…").Height(68).FillWidth()
+					Placeholder("围绕当前资料自由追问（原理、代码函数、易混点皆可反复深挖）…").Height(68).FillWidth()
 				question.OnShortcut(ui.Ctrl, ui.KeyEnter, func() {
 					if !s.Busy && strings.TrimSpace(s.FreeAskQuestion) != "" {
 						s.FreeAskAsync()
@@ -569,7 +604,9 @@ func (s *AppState) wbComposer(c *ui.Context, t *ui.Theme) {
 				ui.Spacer(c)
 
 				submitLabel := "提交 ↑"
-				if !freeAsk && s.PendingRetry {
+				if freeAsk {
+					submitLabel = "发送 ↑"
+				} else if s.PendingRetry {
 					submitLabel = "提交补答 ↑"
 				}
 				canSubmit := !locked && strings.TrimSpace(s.AnswerInput) != ""

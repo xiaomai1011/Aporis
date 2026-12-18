@@ -9,6 +9,7 @@ import (
 	"time"
 
 	hctx "github.com/xiaomai1011/pedagogy-harness/core/context"
+	"github.com/xiaomai1011/pedagogy-harness/core/grounding"
 	"github.com/xiaomai1011/pedagogy-harness/core/guardrail"
 	"github.com/xiaomai1011/pedagogy-harness/core/ingest"
 	"github.com/xiaomai1011/pedagogy-harness/core/knowledge"
@@ -30,6 +31,8 @@ type Config struct {
 	StyleDirectives  string
 	NotesDir         string
 	GuardConfig      *guardrail.Config
+	Grounding        grounding.Config
+	Grounder         *grounding.Grounder
 	Budget           hctx.Budget
 	PassThreshold    float64
 }
@@ -103,11 +106,17 @@ func NewHarness(cfg Config) (*Harness, error) {
 	}
 	guard := guardrail.New(guardCfg, semantic)
 
+	grounder := cfg.Grounder
+	if grounder == nil && cfg.Grounding.Enabled {
+		grounder = grounding.NewGrounder(cfg.Grounding, nil)
+	}
+
 	tutor, err := pedagogy.NewTutor(pedagogy.TutorConfig{
 		Provider:        cfg.Provider,
 		Store:           h.store,
 		Assembler:       hctx.NewAssembler(),
 		Guard:           guard,
+		Grounder:        grounder,
 		AgentSpec:       h.agentSpec,
 		StyleDirectives: cfg.StyleDirectives,
 		NotesDir:        h.notesDir,
@@ -444,6 +453,16 @@ func FormatTrace(tr Trace) string {
 		b.WriteString("\n")
 	} else {
 		b.WriteString("护栏动作：未触发；违规数：初始 0 / 最终 0\n")
+	}
+
+	if tr.Step.Grounding != nil {
+		g := tr.Step.Grounding
+		fmt.Fprintf(&b, "联网查证：%s；命中 %d 条；耗时 %d ms",
+			dashIfEmpty(g.Provider), len(g.Results), g.LatencyMs)
+		if len(g.Warnings) > 0 {
+			b.WriteString("；警告：" + strings.Join(g.Warnings, " | "))
+		}
+		b.WriteString("\n")
 	}
 
 	if tr.Step.Verdict != nil {

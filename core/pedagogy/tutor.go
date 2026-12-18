@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	hctx "github.com/xiaomai1011/pedagogy-harness/core/context"
+	"github.com/xiaomai1011/pedagogy-harness/core/grounding"
 	"github.com/xiaomai1011/pedagogy-harness/core/guardrail"
 	"github.com/xiaomai1011/pedagogy-harness/core/knowledge"
 	"github.com/xiaomai1011/pedagogy-harness/core/llm"
@@ -18,6 +19,34 @@ import (
 )
 
 const singleStepDiscipline = "你是一名严格遵守「单步聚焦追问纪律」的学习教练：每次只推进一个最小认知步骤，只问一个聚焦问题或只给一级提示，绝不一口气讲透答案、绝不直接给出完整答案或完整代码。所有提问与提示必须紧扣提供的原文内容。"
+
+// freeAskSystemPrompt 是自由追问·理论精讲模式专用系统提示：不套用单步防泄题纪律，
+// 允许透彻讲解前置/延伸知识并给出完整代码示例，同时用 3 级软约束防套答案、防闲聊污染。
+const freeAskSystemPrompt = "你是一名专业、耐心、亲切的一对一学科辅导老师，当前处于「自由追问·理论精讲」模式。学习者可以围绕导入资料反复追问编程函数、数学推导或概念原理，请完整、准确、透彻地讲解。\n" +
+	"软约束（按以下优先级把握）：\n" +
+	"1. 前置/延伸知识（与当前资料或同领域相关）：完整透彻讲透，可按需给出完整代码示例、公式推导与分步演算，不要藏着掖着。\n" +
+	"2. 原文忠实与联网核实：以提供的原文切片为主要依据；若有联网参考依据，请结合原文核实前置知识/API/事实，与原文一致则相互印证，若有差异须如实说明。\n" +
+	"3. 防绕过当前活跃考题：若学习者几乎把正在作答的原考题直接粘贴进来索要标准答案，请温和提示：「这是你正在闯关的考题，若想直接看参考答案请点『放弃看答案』；如果想先搞懂背后概念，我可以先拆解原理」，不要直接给出该考题的标准答案。\n" +
+	"4. 偏题处理：若问题与当前资料及所学领域完全无关（如生活闲聊、写请假条等），请以 `[偏题提示]` 开头，用 1–2 句礼貌简短回应，不要展开长篇回答。"
+
+const offTopicPrefix = "[偏题提示]"
+
+// stripOffTopicPrefix 剥离模型按约定输出的 [偏题提示] 前缀（兼容冒号/空格变体）。
+func stripOffTopicPrefix(reply string) (string, bool) {
+	trimmed := strings.TrimSpace(reply)
+	prefix := ""
+	switch {
+	case strings.HasPrefix(trimmed, offTopicPrefix):
+		prefix = offTopicPrefix
+	case strings.HasPrefix(trimmed, "【偏题提示】"):
+		prefix = "【偏题提示】"
+	default:
+		return reply, false
+	}
+	rest := strings.TrimPrefix(trimmed, prefix)
+	rest = strings.TrimLeft(rest, " \t\r\n：:")
+	return strings.TrimSpace(rest), true
+}
 
 // Tutor 编排出题、分级提示、客观评分、放弃、自由追问与盲区生命周期。
 type Tutor struct {
@@ -1253,7 +1282,8 @@ func (t *Tutor) SubmitAnswer(ctx context.Context, req SubmitAnswerRequest) (Answ
 	canRetry := !req.IsRetry && !verdict.Passed && len(missedSeqs) > 0
 	if err := t.appendEvent(req.SessionID, kp.ID, "grade", map[string]any{
 		"verdict": verdict, "outcome": outcome, "weakness_id": weaknessID, "resolved_count": resolved,
-		"is_retry": req.IsRetry, "can_retry": canRetry,
+		"answer": strings.TrimSpace(req.Answer), "is_retry": req.IsRetry, "can_retry": canRetry,
+		"passed_seqs": passedSeqs, "missed_seqs": missedSeqs,
 	}); err != nil {
 		return AnswerResult{}, err
 	}
@@ -1330,7 +1360,7 @@ func fallbackExplanation(kp memory.KnowledgePoint, rubrics []memory.RubricItem, 
 	return b.String()
 }
 
-// FreeAsk 对原文选中片段做自由追问，并经过 Level 0 防泄护栏保护。
+// FreeAsk 处于自由追问·理论精讲模式：不做考试防剧透拦截，可选选区/联网查证并支持流式输出。
 func (t *Tutor) FreeAsk(ctx context.Context, req FreeAskRequest) (FreeAskResult, error) {
 	start := time.Now()
 	query := strings.TrimSpace(req.Question)
@@ -1344,38 +1374,79 @@ func (t *Tutor) FreeAsk(ctx context.Context, req FreeAskRequest) (FreeAskResult,
 			return FreeAskResult{}, err
 		}
 	}
+
+	groundingEnabled := req.EnableWebSearch && t.cfg.Grounder != nil
+	var gOut grounding.Outcome
+	if groundingEnabled {
+		gOut = t.cfg.Grounder.Ground(ctx, query)
+	}
+
+	sysPrompt := freeAskSystemPrompt
+	if s := strings.TrimSpace(t.cfg.StyleDirectives); s != "" {
+		sysPrompt += "\n\n" + s
+	}
+
+	var ub strings.Builder
+	if excerpt := strings.TrimSpace(req.Excerpt); excerpt != "" {
+		ub.WriteString("参考原文片段：\n" + excerpt + "\n\n")
+	}
+	if groundingEnabled && strings.TrimSpace(gOut.ContextText) != "" {
+		ub.WriteString(gOut.ContextText + "\n\n")
+	}
+	if activeQ := strings.TrimSpace(req.ActiveQuestion); activeQ != "" {
+		ub.WriteString("（当前正在闯关的考题，仅供参考防套答案：" + activeQ + "）\n\n")
+	}
+	ub.WriteString("学习者问题：" + query)
+
 	ac, err := t.assemble(hctx.AssembleInput{
-		SystemDirectives: t.directives("你是自由追问导师。针对学习者选中的原文片段做引导式讲解，先追问/拆解一步，不直接抛出完整答案或完整代码。"),
+		SystemDirectives: sysPrompt,
 		Query:            query, Chunks: chunks, History: req.History,
-		CurrentUserTurn: hctx.Turn{Role: llm.RoleUser, Content: "原文片段：\n" + strings.TrimSpace(req.Excerpt) + "\n\n学习者追问：" + query},
+		CurrentUserTurn: hctx.Turn{Role: llm.RoleUser, Content: ub.String()},
 	})
 	if err != nil {
 		return FreeAskResult{}, err
 	}
-	candidate, err := t.chat(ctx, ac.Messages, 0.3, false)
-	if err != nil {
-		return FreeAskResult{}, fmt.Errorf("自由追问模型调用失败: %w", err)
+
+	plugins := []string{"context"}
+	if groundingEnabled {
+		plugins = append(plugins, "grounding")
 	}
-	if candidate == "" {
+	plugins = append(plugins, "llm")
+	if req.OnChunk != nil {
+		plugins = append(plugins, "stream")
+	}
+
+	var reply string
+	if req.OnChunk != nil {
+		temp := 0.3
+		resp, err := t.cfg.Provider.StreamChat(ctx, llm.Request{Messages: ac.Messages, Temperature: &temp}, req.OnChunk)
+		if err != nil {
+			return FreeAskResult{}, fmt.Errorf("自由追问模型调用失败: %w", err)
+		}
+		reply = strings.TrimSpace(resp.Content)
+	} else {
+		if reply, err = t.chat(ctx, ac.Messages, 0.3, false); err != nil {
+			return FreeAskResult{}, fmt.Errorf("自由追问模型调用失败: %w", err)
+		}
+	}
+	if reply == "" {
 		return FreeAskResult{}, errors.New("模型返回的回答为空")
 	}
-	checkIn := guardrail.HintCheckInput{Candidate: candidate, HintLevel: 0, SourceExcerpt: req.Excerpt}
-	outcome, err := t.enforce(ctx, checkIn, ac.Messages, "保持引导式、单步聚焦的回答，不直接给出完整答案或完整代码。")
-	if err != nil {
-		return FreeAskResult{}, err
-	}
-	plugins := []string{"context", "llm", "guardrail"}
-	if outcome.Action != guardrail.ActionPass {
-		plugins = append(plugins, "guardrail_rewrite")
-	}
+	reply, offTopic := stripOffTopicPrefix(reply)
+
 	if err := t.appendEvent(req.SessionID, "", "free_ask", map[string]any{
-		"source_id": req.SourceID, "action": outcome.Action, "excerpt": req.Excerpt, "question": req.Question,
+		"source_id": req.SourceID, "excerpt": req.Excerpt, "question": req.Question,
+		"reply": reply, "citations": gOut.Citations, "off_topic": offTopic, "action": guardrail.ActionPass,
 	}); err != nil {
 		return FreeAskResult{}, err
 	}
 	trace := traceOf("free_ask", plugins, ac, start)
-	trace.Guard = &outcome.Trace
-	return FreeAskResult{Reply: outcome.Content, Action: outcome.Action, Trace: trace}, nil
+	if groundingEnabled {
+		trace.Grounding = &gOut
+	}
+	return FreeAskResult{
+		Reply: reply, Action: guardrail.ActionPass, Citations: gOut.Citations, OffTopic: offTopic, Trace: trace,
+	}, nil
 }
 
 // SaveFreeAskWeakness 将自由追问中发现的盲区一键收进记忆库并同步 Markdown。

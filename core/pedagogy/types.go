@@ -2,6 +2,7 @@ package pedagogy
 
 import (
 	hctx "github.com/xiaomai1011/pedagogy-harness/core/context"
+	"github.com/xiaomai1011/pedagogy-harness/core/grounding"
 	"github.com/xiaomai1011/pedagogy-harness/core/guardrail"
 	"github.com/xiaomai1011/pedagogy-harness/core/llm"
 	"github.com/xiaomai1011/pedagogy-harness/core/memory"
@@ -13,6 +14,7 @@ type TutorConfig struct {
 	Store           *memory.Store
 	Assembler       *hctx.Assembler
 	Guard           *guardrail.Guard
+	Grounder        *grounding.Grounder
 	AgentSpec       string
 	StyleDirectives string
 	NotesDir        string
@@ -27,6 +29,7 @@ type StepTrace struct {
 	ContextSections  []hctx.SectionReport
 	SelectedChunkIDs []string
 	Guard            *guardrail.GuardTrace
+	Grounding        *grounding.Outcome
 	Verdict          *guardrail.GradeVerdict
 	LatencyMs        int64
 }
@@ -110,20 +113,26 @@ type GiveUpResult struct {
 	Trace       StepTrace
 }
 
-// FreeAskRequest 是原文选区自由追问请求。
+// FreeAskRequest 是自由追问请求；Excerpt 可选，缺省时基于当前资料切片与多轮历史自由对话。
 type FreeAskRequest struct {
-	SessionID string
-	SourceID  string
-	Excerpt   string
-	Question  string
-	History   []hctx.Turn
+	SessionID       string
+	SourceID        string
+	Excerpt         string
+	Question        string
+	History         []hctx.Turn
+	EnableWebSearch bool
+	OnChunk         llm.StreamCallback
+	// ActiveQuestion 是当前正在闯关的考题，仅用于防套标准答案的温和提醒。
+	ActiveQuestion string
 }
 
 // FreeAskResult 是自由追问结果。
 type FreeAskResult struct {
-	Reply  string
-	Action guardrail.Action
-	Trace  StepTrace
+	Reply     string
+	Action    guardrail.Action
+	Citations []memory.Citation
+	OffTopic  bool
+	Trace     StepTrace
 }
 
 // SaveFreeAskWeaknessRequest 是将自由追问一键收进盲区的请求。

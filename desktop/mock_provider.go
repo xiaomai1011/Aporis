@@ -53,7 +53,7 @@ func mockKindOf(req llm.Request) string {
 		return "grade"
 	case strings.Contains(u, "请给出简明参考解析") || strings.Contains(s, "答疑导师"):
 		return "giveup"
-	case strings.Contains(s, "自由追问导师") || strings.Contains(u, "原文片段："):
+	case strings.Contains(s, "自由追问") || strings.Contains(u, "学习者问题：") || strings.Contains(u, "原文片段："):
 		return "freeask"
 	default:
 		return "unknown"
@@ -455,7 +455,20 @@ func mockGiveUpResponse(req llm.Request) string {
 }
 
 func mockFreeAskResponse() string {
-	return "我们可以先把这段原文拆成两步来看：它讨论的核心对象是什么？其中最关键的条件或转折在哪里？请先用一句话说出你的理解，我再帮你补齐下一步。"
+	return "**理论要点**\n\n" +
+		"理解这个问题可以抓住「对象 → 条件 → 过程 → 结果」这条主线：先明确输入和前提条件，再观察中间发生了什么变化，最后用结果反推每一步为什么成立。\n\n" +
+		"**代码示例**\n\n" +
+		"```go\n" +
+		"func stepByStep(input int) int {\n" +
+		"    // 1. 先检查前提条件是否满足\n" +
+		"    if input < 0 {\n" +
+		"        return 0\n" +
+		"    }\n" +
+		"    // 2. 按核心机制逐步推导并返回结果\n" +
+		"    return input * 2\n" +
+		"}\n" +
+		"```\n\n" +
+		"你可以把原文中的具体条件代入第一步，再对照第二步验证结果是否符合预期；如果某一步卡住，回看对应原文段落即可。"
 }
 
 func (p *interactiveMockProvider) respond(req llm.Request) (llm.Response, error) {

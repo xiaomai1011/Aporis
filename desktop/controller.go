@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 
 	hctx "github.com/xiaomai1011/pedagogy-harness/core/context"
 	"github.com/xiaomai1011/pedagogy-harness/core/engine"
+	"github.com/xiaomai1011/pedagogy-harness/core/grounding"
 	"github.com/xiaomai1011/pedagogy-harness/core/guardrail"
 	"github.com/xiaomai1011/pedagogy-harness/core/ingest"
 	"github.com/xiaomai1011/pedagogy-harness/core/knowledge"
@@ -59,12 +61,13 @@ DNS 将域名解析为 IP 地址：浏览器先检查本地缓存，再向递归
 
 // ChatMessage 是工作台对话区的一条消息。
 type ChatMessage struct {
-	Role      string
-	Title     string
-	Body      string
-	Badge     string
-	Timestamp string
-	MD        markdown.Options
+	Role        string
+	Title       string
+	Body        string
+	Badge       string
+	Timestamp   string
+	MD          markdown.Options
+	SkipHistory bool
 }
 
 // StateOptions 允许单测注入配置目录、凭据存储与窗口。
@@ -95,6 +98,11 @@ type AppState struct {
 	ModelsLoading   bool
 	ModelsStatus    string
 
+	// 联网查证配置
+	EnableWebSearch   bool
+	WebSearchKeyInput string
+	WebSearchKeySaved bool
+
 	// 自定义规则包表单
 	CustomPackName       string
 	CustomPackDesc       string
@@ -111,6 +119,7 @@ type AppState struct {
 	KnowledgePoints  []memory.KnowledgePoint
 	SelectedKPID     string
 	ActiveSession    *memory.Session
+	SourceSessions   []memory.Session
 	CurrentHintLevel int
 	Messages         []ChatMessage
 	StreamingText    string
@@ -167,6 +176,7 @@ type AppState struct {
 	chunkLines       map[string]int
 	sourceImages     map[string][]byte
 	sourceImageInfos map[string]string
+	sessionMessages  map[string][]ChatMessage
 	pdfServer        *pdfPreviewServer
 }
 
@@ -194,6 +204,7 @@ func NewAppState(opts StateOptions) (*AppState, error) {
 		chunkLines:       map[string]int{},
 		sourceImages:     map[string][]byte{},
 		sourceImageInfos: map[string]string{},
+		sessionMessages:  map[string][]ChatMessage{},
 		PDFViewMode:      "pdf",
 		PDFPage:          1,
 	}
@@ -205,6 +216,14 @@ func NewAppState(opts StateOptions) (*AppState, error) {
 	} else if strings.TrimSpace(key) != "" {
 		st.APIKeySaved = true
 	}
+	if key, err := secrets.Get(webSearchSecretKey); err != nil {
+		if st.ErrorBanner == "" {
+			st.ErrorBanner = "读取联网搜索凭据失败：" + err.Error()
+		}
+	} else if strings.TrimSpace(key) != "" {
+		st.WebSearchKeySaved = true
+	}
+	st.EnableWebSearch = st.Cfg.WebSearchEnabled
 	if spec, err := engine.LoadAgentSpec(cfg.AgentSpecPath); err == nil {
 		st.AgentSpecDraft = spec
 		st.AgentSpecStatus = fmt.Sprintf("已加载（%d 字）", utf8.RuneCountInString(spec))
@@ -422,6 +441,12 @@ func (s *AppState) buildHarnessConfig(provider llm.Provider) engine.Config {
 	enableSemantic := s.Cfg.EnableSemanticCheck
 	guardCfg := pack.ToGuardConfig(&enableSemantic)
 	spec, _ := engine.LoadAgentSpec(s.Cfg.AgentSpecPath)
+	searchKey := ""
+	if s.secrets != nil {
+		if key, err := s.secrets.Get(webSearchSecretKey); err == nil {
+			searchKey = strings.TrimSpace(key)
+		}
+	}
 	return engine.Config{
 		DBPath:          s.Cfg.DBPath,
 		Provider:        provider,
@@ -430,6 +455,11 @@ func (s *AppState) buildHarnessConfig(provider llm.Provider) engine.Config {
 		NotesDir:        s.Cfg.NotesDir,
 		GuardConfig:     &guardCfg,
 		PassThreshold:   guardCfg.PassThreshold,
+		Grounding: grounding.Config{
+			Enabled:  s.Cfg.WebSearchEnabled && strings.TrimSpace(s.Cfg.WebSearchProvider) != "off",
+			Provider: s.Cfg.WebSearchProvider,
+			APIKey:   searchKey,
+		},
 	}
 }
 
@@ -1106,6 +1136,202 @@ func (s *AppState) RefreshAll() {
 	s.refreshTracesInternal()
 }
 
+// saveCurrentSessionMessages 将当前对话流副本缓存到当前会话 ID 下，切换资料/会话前调用。
+func (s *AppState) saveCurrentSessionMessages() {
+	if s.ActiveSession == nil || strings.TrimSpace(s.ActiveSession.ID) == "" {
+		return
+	}
+	if s.sessionMessages == nil {
+		s.sessionMessages = map[string][]ChatMessage{}
+	}
+	cp := make([]ChatMessage, len(s.Messages))
+	copy(cp, s.Messages)
+	s.sessionMessages[s.ActiveSession.ID] = cp
+}
+
+// listStudySessionsForSource 返回指定资料下的学习会话（按 UpdatedAt/CreatedAt 倒序，最新在前）。
+func (s *AppState) listStudySessionsForSource(sourceID string) []memory.Session {
+	if s.harness == nil || strings.TrimSpace(sourceID) == "" {
+		return nil
+	}
+	all, err := s.harness.ListSessions("")
+	if err != nil {
+		s.ErrorBanner = "读取学习会话失败：" + err.Error()
+		return nil
+	}
+	out := make([]memory.Session, 0)
+	for _, sess := range all {
+		if sess.SourceID == sourceID && sess.Mode == memory.SessionStudy {
+			out = append(out, sess)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		}
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	return out
+}
+
+func newMessageAt(role, title, body, badge string, ts time.Time) ChatMessage {
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	return ChatMessage{
+		Role:      role,
+		Title:     title,
+		Body:      body,
+		Badge:     badge,
+		Timestamp: ts.Format("2006-01-02 15:04:05"),
+	}
+}
+
+func formatFreeAskBody(reply string, citations []memory.Citation, offTopic bool) string {
+	body := strings.TrimSpace(reply)
+	if len(citations) > 0 {
+		var b strings.Builder
+		b.WriteString(body)
+		b.WriteString("\n\n**联网参考来源**")
+		for _, c := range citations {
+			label := strings.TrimSpace(c.Label)
+			u := strings.TrimSpace(c.URL)
+			if label == "" {
+				label = u
+			}
+			if u != "" {
+				fmt.Fprintf(&b, "\n- [%s](%s)", label, u)
+			} else if label != "" {
+				fmt.Fprintf(&b, "\n- %s", label)
+			}
+		}
+		body = b.String()
+	}
+	if offTopic {
+		body += "\n\n> *提示：该问题超出当前资料范围，未计入本学习会话上下文。*"
+	}
+	return body
+}
+
+// loadSessionMessagesFromStore 从 SQLite events 重建干净的会话消息与最近一条考题的评分键。
+func (s *AppState) loadSessionMessagesFromStore(sessionID string) ([]ChatMessage, []pedagogy.QuestionCheckItem) {
+	if s.harness == nil || s.harness.Store() == nil || strings.TrimSpace(sessionID) == "" {
+		return nil, nil
+	}
+	events, err := s.harness.Store().ListEvents(sessionID, 0)
+	if err != nil {
+		s.ErrorBanner = "读取会话历史失败：" + err.Error()
+		return nil, nil
+	}
+	msgs := make([]ChatMessage, 0, len(events))
+	var lastCheckItems []pedagogy.QuestionCheckItem
+	for _, ev := range events {
+		switch ev.EventType {
+		case "ask_question":
+			var p struct {
+				Question   string                       `json:"question"`
+				CheckItems []pedagogy.QuestionCheckItem `json:"check_items"`
+			}
+			if err := json.Unmarshal([]byte(ev.PayloadJSON), &p); err != nil {
+				continue
+			}
+			msgs = append(msgs, newMessageAt("tutor", "考察题", p.Question, "出题", ev.CreatedAt))
+			lastCheckItems = append([]pedagogy.QuestionCheckItem(nil), p.CheckItems...)
+		case "hint":
+			var p struct {
+				Level   int              `json:"level"`
+				Action  guardrail.Action `json:"action"`
+				Content string           `json:"content"`
+			}
+			if err := json.Unmarshal([]byte(ev.PayloadJSON), &p); err != nil {
+				continue
+			}
+			msgs = append(msgs, newMessageAt("hint", fmt.Sprintf("L%d 提示", p.Level), p.Content, guardBadge(p.Action), ev.CreatedAt))
+		case "grade":
+			var p struct {
+				Verdict       guardrail.GradeVerdict  `json:"verdict"`
+				Outcome       pedagogy.MasteryOutcome `json:"outcome"`
+				WeaknessID    string                  `json:"weakness_id"`
+				ResolvedCount int64                   `json:"resolved_count"`
+				Answer        string                  `json:"answer"`
+				IsRetry       bool                    `json:"is_retry"`
+				CanRetry      bool                    `json:"can_retry"`
+				PassedSeqs    []int                   `json:"passed_seqs"`
+				MissedSeqs    []int                   `json:"missed_seqs"`
+			}
+			if err := json.Unmarshal([]byte(ev.PayloadJSON), &p); err != nil {
+				continue
+			}
+			if ans := strings.TrimSpace(p.Answer); ans != "" {
+				title := "我的作答"
+				if p.IsRetry {
+					title = "补答"
+				}
+				msgs = append(msgs, newMessageAt("user", title, ans, "", ev.CreatedAt))
+			}
+			res := pedagogy.AnswerResult{
+				Verdict:       p.Verdict,
+				Outcome:       p.Outcome,
+				WeaknessID:    p.WeaknessID,
+				ResolvedCount: p.ResolvedCount,
+				CanRetry:      p.CanRetry,
+				IsRetry:       p.IsRetry,
+				PassedSeqs:    p.PassedSeqs,
+				MissedSeqs:    p.MissedSeqs,
+			}
+			msgs = append(msgs, newMessageAt("verdict", "评分结果", formatVerdictBody(res),
+				masteryStatusLabel(p.Outcome.NewStatus), ev.CreatedAt))
+		case "give_up":
+			var p struct {
+				Explanation string `json:"explanation"`
+			}
+			if err := json.Unmarshal([]byte(ev.PayloadJSON), &p); err != nil {
+				continue
+			}
+			msgs = append(msgs, newMessageAt("verdict", "参考解析", p.Explanation, "已放弃", ev.CreatedAt))
+		case "free_ask":
+			var p struct {
+				Question  string            `json:"question"`
+				Reply     string            `json:"reply"`
+				Citations []memory.Citation `json:"citations"`
+				OffTopic  bool              `json:"off_topic"`
+			}
+			if err := json.Unmarshal([]byte(ev.PayloadJSON), &p); err != nil {
+				continue
+			}
+			msgs = append(msgs, newMessageAt("user", "自由追问", p.Question, "", ev.CreatedAt))
+			msgs[len(msgs)-1].SkipHistory = p.OffTopic
+			if strings.TrimSpace(p.Reply) != "" {
+				badge := ""
+				if p.OffTopic {
+					badge = "偏题提示"
+				}
+				msgs = append(msgs, newMessageAt("tutor", "自由追问",
+					formatFreeAskBody(p.Reply, p.Citations, p.OffTopic), badge, ev.CreatedAt))
+				msgs[len(msgs)-1].SkipHistory = p.OffTopic
+			}
+		}
+	}
+	return msgs, lastCheckItems
+}
+
+// restoreSessionMessages 优先使用内存缓存恢复消息，并同步从 events 还原评分键。
+func (s *AppState) restoreSessionMessages(sessionID string) ([]ChatMessage, []pedagogy.QuestionCheckItem) {
+	if s.sessionMessages == nil {
+		s.sessionMessages = map[string][]ChatMessage{}
+	}
+	if cached, ok := s.sessionMessages[sessionID]; ok {
+		_, items := s.loadSessionMessagesFromStore(sessionID)
+		return append([]ChatMessage(nil), cached...), items
+	}
+	msgs, items := s.loadSessionMessagesFromStore(sessionID)
+	s.sessionMessages[sessionID] = append([]ChatMessage(nil), msgs...)
+	return msgs, items
+}
+
 func (s *AppState) selectSourceInternal(sourceID string, resetHint bool) {
 	if s.harness == nil {
 		return
@@ -1126,16 +1352,28 @@ func (s *AppState) selectSourceInternal(sourceID string, resetHint bool) {
 		s.ErrorBanner = "未找到资料：" + sourceID
 		return
 	}
+	s.saveCurrentSessionMessages()
 	s.loadSourceIntoState(src, resetHint)
-	if s.ActiveSession == nil || s.ActiveSession.SourceID != sourceID ||
-		s.ActiveSession.Mode != memory.SessionStudy || s.ActiveSession.Status != memory.SessionActive {
+	sessions := s.listStudySessionsForSource(sourceID)
+	s.SourceSessions = sessions
+	if len(sessions) > 0 {
+		sc := sessions[0]
+		s.ActiveSession = &sc
+		s.Messages, s.ActiveCheckItems = s.restoreSessionMessages(sc.ID)
+	} else {
+		s.ActiveSession = nil
+		s.Messages = nil
+		s.ActiveCheckItems = nil
 		if sess, err := s.harness.StartStudySession(sourceID, ""); err == nil {
 			sc := sess
 			s.ActiveSession = &sc
+			s.SourceSessions = s.listStudySessionsForSource(sourceID)
 		} else {
 			s.ErrorBanner = "创建学习会话失败：" + err.Error()
 		}
 	}
+	s.PendingRetry = false
+	s.RetryPassedSeqs = nil
 	s.StreamingText = ""
 	s.AnswerInput = ""
 	s.StatusBanner = "已切换资料：" + src.Title
@@ -1170,6 +1408,8 @@ func (s *AppState) finishImportInWorker(h *engine.Harness, outcome engine.Import
 	traces := h.RecentTraces(50)
 
 	s.postFinish(func() {
+		// 切换资料前先把上一份资料的当前对话流写入其会话缓存，避免串台。
+		s.saveCurrentSessionMessages()
 		s.Sources = sources
 		s.SelectedSourceID = sourceID
 		s.Chunks = chunks
@@ -1184,8 +1424,12 @@ func (s *AppState) finishImportInWorker(h *engine.Harness, outcome engine.Import
 		s.CurrentHintLevel = 0
 		s.AnswerInput = ""
 		s.StreamingText = ""
+		s.PendingRetry = false
+		s.RetryPassedSeqs = nil
+		s.ActiveCheckItems = nil
 		s.FreeAskExcerpt = ""
 		s.FreeAskQuestion = ""
+		s.SourceSessions = s.listStudySessionsForSource(sourceID)
 		if len(imageData) > 0 {
 			if s.sourceImages == nil {
 				s.sourceImages = map[string][]byte{}
@@ -1220,8 +1464,16 @@ func (s *AppState) finishImportInWorker(h *engine.Harness, outcome engine.Import
 		} else {
 			s.SelectedKPID = ""
 		}
-		s.Messages = append(s.Messages, s.newMessage("system", "资料已导入",
-			fmt.Sprintf("已导入《%s》：抽取 %d 个考点、%d 张速查卡。", source.Title, len(kps), cardCount), "导入"))
+		s.Messages = []ChatMessage{s.newMessage("system", "资料已导入",
+			fmt.Sprintf("已导入《%s》：抽取 %d 个考点、%d 张速查卡。", source.Title, len(kps), cardCount), "导入")}
+		if s.ActiveSession != nil && s.ActiveSession.ID != "" {
+			if s.sessionMessages == nil {
+				s.sessionMessages = map[string][]ChatMessage{}
+			}
+			cp := make([]ChatMessage, len(s.Messages))
+			copy(cp, s.Messages)
+			s.sessionMessages[s.ActiveSession.ID] = cp
+		}
 		s.Traces = traces
 		s.searchQuickRefInternal()
 		s.StatusBanner = fmt.Sprintf("已导入《%s》，共 %d 个考点。", source.Title, len(kps))
@@ -1355,6 +1607,122 @@ func (s *AppState) SelectSource(sourceID string) {
 	s.RetryPassedSeqs = nil
 	s.ActiveCheckItems = nil
 	s.selectSourceInternal(sourceID, true)
+}
+
+func (s *AppState) resolveSource(sourceID string) (memory.Source, bool) {
+	if src, ok := findSource(s.Sources, sourceID); ok {
+		return src, true
+	}
+	if s.harness == nil {
+		return memory.Source{}, false
+	}
+	if sources, err := s.harness.ListSources(""); err == nil {
+		s.Sources = sources
+		if src, ok := findSource(sources, sourceID); ok {
+			return src, true
+		}
+	}
+	if got, err := s.harness.Store().GetSource(sourceID); err == nil {
+		return got, true
+	}
+	return memory.Source{}, false
+}
+
+// StartNewSourceSession 为当前/指定资料开启一个全新的学习会话并清空主画布。
+func (s *AppState) StartNewSourceSession(sourceID string) {
+	sourceID = strings.TrimSpace(sourceID)
+	if sourceID == "" {
+		sourceID = s.SelectedSourceID
+	}
+	if sourceID == "" {
+		s.ErrorBanner = "资料 ID 不能为空"
+		return
+	}
+	if s.harness == nil {
+		s.ErrorBanner = "Harness 尚未初始化"
+		return
+	}
+	s.saveCurrentSessionMessages()
+	if sourceID != s.SelectedSourceID {
+		src, ok := s.resolveSource(sourceID)
+		if !ok {
+			s.ErrorBanner = "未找到资料：" + sourceID
+			return
+		}
+		s.loadSourceIntoState(src, true)
+	}
+	sess, err := s.harness.StartStudySession(sourceID, "")
+	if err != nil {
+		s.ErrorBanner = "创建学习会话失败：" + err.Error()
+		return
+	}
+	sc := sess
+	s.ActiveSession = &sc
+	s.SourceSessions = s.listStudySessionsForSource(sourceID)
+	if s.sessionMessages == nil {
+		s.sessionMessages = map[string][]ChatMessage{}
+	}
+	s.sessionMessages[sc.ID] = nil
+	s.Messages = nil
+	s.PendingRetry = false
+	s.RetryPassedSeqs = nil
+	s.ActiveCheckItems = nil
+	s.CurrentHintLevel = 0
+	s.StreamingText = ""
+	s.AnswerInput = ""
+	s.ActiveTab = TabWorkbench
+	s.ErrorBanner = ""
+	s.StatusBanner = "已开启新对话"
+}
+
+// SelectSession 切换到指定历史学习会话并还原其对话与评分键。
+func (s *AppState) SelectSession(sessionID string) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		s.ErrorBanner = "会话 ID 不能为空"
+		return
+	}
+	if s.harness == nil {
+		s.ErrorBanner = "Harness 尚未初始化"
+		return
+	}
+	s.saveCurrentSessionMessages()
+	var target memory.Session
+	found := false
+	for _, sess := range s.SourceSessions {
+		if sess.ID == sessionID {
+			target, found = sess, true
+			break
+		}
+	}
+	if !found {
+		got, err := s.harness.Store().GetSession(sessionID)
+		if err != nil {
+			s.ErrorBanner = "未找到会话：" + sessionID
+			return
+		}
+		target, found = got, true
+	}
+	if target.SourceID != s.SelectedSourceID {
+		src, ok := s.resolveSource(target.SourceID)
+		if !ok {
+			s.ErrorBanner = "未找到资料：" + target.SourceID
+			return
+		}
+		s.loadSourceIntoState(src, true)
+	}
+	sc := target
+	s.ActiveSession = &sc
+	s.SourceSessions = s.listStudySessionsForSource(sc.SourceID)
+	s.Messages, s.ActiveCheckItems = s.restoreSessionMessages(sc.ID)
+	s.PendingRetry = false
+	s.RetryPassedSeqs = nil
+	s.CurrentHintLevel = 0
+	s.StreamingText = ""
+	s.AnswerInput = ""
+	s.ActiveTab = TabWorkbench
+	s.ErrorBanner = ""
+	s.StatusBanner = "已切换至历史对话"
 }
 
 // SelectKP 选中考点、清零提示等级并滚动到对应原文切片。
@@ -1553,6 +1921,9 @@ func (s *AppState) buildContextHistory() []hctx.Turn {
 	turns := make([]hctx.Turn, 0, maxContextHistoryTurns)
 	for i := range s.Messages {
 		m := &s.Messages[i]
+		if m.SkipHistory {
+			continue
+		}
 		body := strings.TrimSpace(m.Body)
 		if body == "" {
 			continue
@@ -1570,15 +1941,33 @@ func (s *AppState) buildContextHistory() []hctx.Turn {
 	return turns
 }
 
+// latestActiveQuestion 返回当前会话最近一条尚未通过/放弃的考察题正文，用于自由追问防套题。
+func (s *AppState) latestActiveQuestion() string {
+	for i := len(s.Messages) - 1; i >= 0; i-- {
+		m := &s.Messages[i]
+		switch m.Role {
+		case "verdict":
+			if m.Title == "参考解析" || m.Badge == "已放弃" || m.Badge == "已掌握" || m.Badge == "人工掌握" {
+				return ""
+			}
+			if strings.Contains(m.Body, "已记入盲区清单，后续可一键复测拿「独立掌握」") {
+				return ""
+			}
+		case "tutor":
+			if m.Title == "考察题" || m.Title == "专项复测题" || m.Badge == "出题" || m.Badge == "复测" {
+				return strings.TrimSpace(m.Body)
+			}
+		}
+	}
+	return ""
+}
+
 func formatVerdictBody(res pedagogy.AnswerResult) string {
 	var b strings.Builder
 	feedback := strings.TrimSpace(res.Verdict.Feedback)
 	if feedback != "" {
 		b.WriteString(feedback)
 		b.WriteString("\n\n")
-	}
-	if res.IsRetry && res.Outcome.Reason == "passed_on_retry" && !strings.Contains(feedback, "盲区") {
-		b.WriteString("补答全对！已为你记入盲区清单，方便后续复测拿独立掌握。\n\n")
 	}
 	hasAsk := false
 	for _, item := range res.Verdict.ItemResults {
@@ -1609,18 +1998,24 @@ func formatVerdictBody(res pedagogy.AnswerResult) string {
 		}
 		b.WriteString("\n")
 	}
-	if res.CanRetry {
+	switch {
+	case res.CanRetry:
 		b.WriteString("你可以直接针对上方 ❌ 项补答 1 次（已 ✅ 项自动保留，无需重打），或点下方 L1–L3 提示。\n\n")
+	case !res.CanRetry && res.Outcome.NewStatus == memory.StatusWeakness && res.Verdict.Passed:
+		if res.Outcome.Reason == "passed_on_retry" {
+			b.WriteString("补答已全对，已记入盲区清单，后续可一键复测拿「独立掌握」。\n\n")
+		} else {
+			b.WriteString("本次使用了提示，已记入盲区清单，后续可一键复测拿「独立掌握」。\n\n")
+		}
 	}
-	fmt.Fprintf(&b, "要点命中 %d/%d（得分 %.0f%%）", res.Verdict.HitCount, res.Verdict.TotalCount, res.Verdict.Score*100)
-	if len(res.Verdict.MissedMustHit) > 0 && res.Outcome.NewStatus != memory.StatusMastered {
-		fmt.Fprintf(&b, "；尚有 %d 条必答要点未完整覆盖（可在右侧「Harness 透视」查看明细）", len(res.Verdict.MissedMustHit))
+	out := strings.TrimSpace(b.String())
+	if out == "" {
+		if res.Verdict.Passed {
+			return "回答准确，已独立掌握。"
+		}
+		return "尚未完整命中要点，可在右侧「Harness 透视」查看明细。"
 	}
-	fmt.Fprintf(&b, "；裁决：%s（%s）。", masteryStatusLabel(res.Outcome.NewStatus), res.Outcome.Reason)
-	if res.ResolvedCount > 0 {
-		fmt.Fprintf(&b, "\n已归档解决 %d 条盲区。", res.ResolvedCount)
-	}
-	return b.String()
+	return out
 }
 
 func masteryStatusLabel(status memory.MasteryStatus) string {
@@ -1767,7 +2162,7 @@ func (s *AppState) GiveUpAsync() {
 	})
 }
 
-// FreeAskAsync 对原文选中片段（或 FreeAskExcerpt）进行自由追问。
+// FreeAskAsync 对原文选中片段（可选）进行自由追问，支持无片段直接提问与联网查证。
 func (s *AppState) FreeAskAsync() {
 	question := strings.TrimSpace(s.FreeAskQuestion)
 	if question == "" {
@@ -1778,10 +2173,6 @@ func (s *AppState) FreeAskAsync() {
 	if excerpt == "" {
 		excerpt = strings.TrimSpace(s.FreeAskExcerpt)
 	}
-	if excerpt == "" {
-		s.ErrorBanner = "请先在原文中选中片段，或填写追问片段"
-		return
-	}
 	sourceID := s.SelectedSourceID
 	sid := ""
 	if s.ActiveSession != nil {
@@ -1789,7 +2180,12 @@ func (s *AppState) FreeAskAsync() {
 	}
 	s.FreeAskExcerpt = excerpt
 	history := s.buildContextHistory()
+	enableWeb := s.EnableWebSearch
+	activeQ := s.latestActiveQuestion()
 	s.Messages = append(s.Messages, s.newMessage("user", "自由追问", question, ""))
+	userIdx := len(s.Messages) - 1
+	s.FreeAskQuestion = ""
+	s.StreamingText = ""
 	s.launchOp("正在自由追问…", func(h *engine.Harness, ctx context.Context) {
 		sessionID := sid
 		if sessionID == "" && sourceID != "" {
@@ -1800,11 +2196,20 @@ func (s *AppState) FreeAskAsync() {
 			}
 		}
 		res, err := h.FreeAsk(ctx, pedagogy.FreeAskRequest{
-			SessionID: sessionID,
-			SourceID:  sourceID,
-			Excerpt:   excerpt,
-			Question:  question,
-			History:   history,
+			SessionID:       sessionID,
+			SourceID:        sourceID,
+			Excerpt:         excerpt,
+			Question:        question,
+			History:         history,
+			EnableWebSearch: enableWeb,
+			ActiveQuestion:  activeQ,
+			OnChunk: func(chunk llm.StreamChunk) error {
+				if chunk.Delta != "" {
+					delta := chunk.Delta
+					s.postUI(func() { s.StreamingText += delta })
+				}
+				return nil
+			},
 		})
 		if err != nil {
 			s.postFail("自由追问失败", err)
@@ -1812,11 +2217,31 @@ func (s *AppState) FreeAskAsync() {
 		}
 		traces := h.RecentTraces(50)
 		s.postFinish(func() {
-			s.Messages = append(s.Messages, s.newMessage("tutor", "自由追问", res.Reply, guardBadge(res.Action)))
+			s.StreamingText = ""
+			body := formatFreeAskBody(res.Reply, res.Citations, res.OffTopic)
+			badge := ""
+			if res.OffTopic {
+				badge = "偏题提示"
+			}
+			if res.OffTopic && userIdx >= 0 && userIdx < len(s.Messages) {
+				s.Messages[userIdx].SkipHistory = true
+			}
+			s.Messages = append(s.Messages, s.newMessage("tutor", "自由追问", body, badge))
+			if res.OffTopic {
+				s.Messages[len(s.Messages)-1].SkipHistory = true
+			}
 			s.FreeAskQuestion = ""
 			s.FreeAskExcerpt = excerpt
 			s.Traces = traces
-			s.StatusBanner = "已返回自由追问引导。"
+			s.saveCurrentSessionMessages()
+			switch {
+			case res.OffTopic:
+				s.StatusBanner = "已返回自由追问引导（偏题提示，未计入学习上下文）。"
+			case len(res.Citations) > 0:
+				s.StatusBanner = "已返回自由追问引导（已联网查证）。"
+			default:
+				s.StatusBanner = "已返回自由追问引导。"
+			}
 		})
 	})
 }
@@ -2389,6 +2814,17 @@ func (s *AppState) SaveSettings() {
 		s.ErrorBanner = "护栏档位仅支持 strict/balanced/relaxed 或留空"
 		return
 	}
+	cfg.WebSearchProvider = strings.ToLower(strings.TrimSpace(cfg.WebSearchProvider))
+	switch cfg.WebSearchProvider {
+	case "":
+		cfg.WebSearchProvider = "auto"
+	case "off":
+		cfg.WebSearchProvider = "off"
+		cfg.WebSearchEnabled = false
+	case "auto", "wikipedia", "duckduckgo", "tavily", "bocha":
+	default:
+		cfg.WebSearchProvider = "auto"
+	}
 	if key := strings.TrimSpace(s.APIKeyInput); key != "" {
 		if err := s.secrets.Set(apiKeySecretKey, key); err != nil {
 			s.ErrorBanner = "保存 API Key 失败：" + err.Error()
@@ -2396,7 +2832,16 @@ func (s *AppState) SaveSettings() {
 		}
 		s.APIKeySaved = true
 	}
+	if key := strings.TrimSpace(s.WebSearchKeyInput); key != "" {
+		if err := s.secrets.Set(webSearchSecretKey, key); err != nil {
+			s.ErrorBanner = "保存联网搜索 API Key 失败：" + err.Error()
+			return
+		}
+		s.WebSearchKeyInput = ""
+		s.WebSearchKeySaved = true
+	}
 	s.Cfg = cfg
+	s.EnableWebSearch = s.Cfg.WebSearchEnabled
 	if !s.saveConfig() {
 		return
 	}
@@ -2409,6 +2854,46 @@ func (s *AppState) SaveSettings() {
 	if s.Cfg.ProviderMode == "openai" || s.Cfg.ProviderMode == "ollama" {
 		s.FetchModelsAsync()
 	}
+}
+
+// ToggleWebSearch 开关联网查证并同步持久化配置，按需重建 Harness 以生效。
+func (s *AppState) ToggleWebSearch() {
+	s.EnableWebSearch = !s.EnableWebSearch
+	s.Cfg.WebSearchEnabled = s.EnableWebSearch
+	if s.EnableWebSearch && strings.TrimSpace(s.Cfg.WebSearchProvider) == "off" {
+		s.Cfg.WebSearchProvider = "auto"
+	}
+	if !s.saveConfig() {
+		return
+	}
+	if s.harness != nil {
+		if err := s.ReloadHarness(); err != nil {
+			return
+		}
+	}
+	s.ErrorBanner = ""
+	if s.EnableWebSearch {
+		s.StatusBanner = "已开启联网查证。"
+	} else {
+		s.StatusBanner = "已关闭联网查证。"
+	}
+}
+
+// ClearWebSearchKey 清除系统凭据中保存的联网搜索 API Key 并重建 Harness。
+func (s *AppState) ClearWebSearchKey() {
+	if err := s.secrets.Delete(webSearchSecretKey); err != nil {
+		s.ErrorBanner = "清除联网搜索 API Key 失败：" + err.Error()
+		return
+	}
+	s.WebSearchKeyInput = ""
+	s.WebSearchKeySaved = false
+	if s.harness != nil {
+		if err := s.ReloadHarness(); err != nil {
+			return
+		}
+	}
+	s.ErrorBanner = ""
+	s.StatusBanner = "已清除保存的联网搜索 API Key。"
 }
 
 // ClearAPIKey 清除系统凭据中保存的 API Key。

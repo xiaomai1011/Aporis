@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	secretServiceName = "Aporis"
-	apiKeySecretKey   = "openai_api_key"
+	secretServiceName  = "Aporis"
+	apiKeySecretKey    = "openai_api_key"
+	webSearchSecretKey = "web_search_api_key"
 
 	defaultProviderMode  = "mock"
 	defaultOpenAIBaseURL = "https://api.openai.com/v1"
@@ -103,6 +104,8 @@ type AppConfig struct {
 	EnableSemanticCheck bool              `json:"enable_semantic_check"`
 	GuardPresetOverride string            `json:"guard_preset_override"`
 	DarkMode            bool              `json:"dark_mode"`
+	WebSearchEnabled    bool              `json:"web_search_enabled"`
+	WebSearchProvider   string            `json:"web_search_provider"`
 }
 
 func defaultConfigDir() string {
@@ -141,6 +144,8 @@ func DefaultAppConfig(configDir string) AppConfig {
 		EnableSemanticCheck: false,
 		GuardPresetOverride: "",
 		DarkMode:            true,
+		WebSearchEnabled:    true,
+		WebSearchProvider:   "auto",
 	}
 }
 
@@ -191,6 +196,20 @@ func normalizeAppConfig(cfg AppConfig, configDir string) AppConfig {
 	}
 	if !validPresetOverride(cfg.GuardPresetOverride) {
 		cfg.GuardPresetOverride = ""
+	}
+	provider := strings.ToLower(strings.TrimSpace(cfg.WebSearchProvider))
+	switch provider {
+	case "":
+		// 旧版 config.json 不含联网搜索字段：默认开启 auto 联网查证。
+		cfg.WebSearchProvider = "auto"
+		cfg.WebSearchEnabled = true
+	case "off":
+		cfg.WebSearchProvider = "off"
+		cfg.WebSearchEnabled = false
+	case "auto", "wikipedia", "duckduckgo", "tavily", "bocha":
+		cfg.WebSearchProvider = provider
+	default:
+		cfg.WebSearchProvider = "auto"
 	}
 	return cfg
 }

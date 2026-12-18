@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xiaomai1011/pedagogy-harness/core/grounding"
 	"github.com/xiaomai1011/pedagogy-harness/core/guardrail"
 	"github.com/xiaomai1011/pedagogy-harness/core/ingest"
 	"github.com/xiaomai1011/pedagogy-harness/core/knowledge"
@@ -270,6 +271,80 @@ func TestHarnessLayer2ReusesProvider(t *testing.T) {
 	}
 	if !foundSemantic {
 		t.Fatalf("Layer2 未记录 semantic_spoiler: %+v", second.Trace.Guard.InitialViolations)
+	}
+}
+
+type engineStubSearcher struct {
+	results []grounding.SearchResult
+}
+
+func (s engineStubSearcher) Name() string { return "stub" }
+
+func (s engineStubSearcher) Search(ctx context.Context, query string, maxResults int) ([]grounding.SearchResult, error) {
+	return s.results, nil
+}
+
+func TestHarnessGrounderPassthroughAndTraceFormat(t *testing.T) {
+	provider := &llm.MockProvider{Replies: []llm.MockReply{
+		{Content: "TCP 三次握手用于同步序列号并确认双方收发能力。"},
+		{Content: "ok"},
+	}}
+	grounder := grounding.NewGrounder(grounding.Config{Enabled: true, Provider: "stub", MaxResults: 3},
+		engineStubSearcher{results: []grounding.SearchResult{
+			{Title: "TCP 三次握手", URL: "https://example.com/tcp", Snippet: "三次握手同步初始序列号", Source: "stub"},
+		}})
+	h, err := NewHarness(Config{Provider: provider, Grounder: grounder})
+	if err != nil {
+		t.Fatalf("NewHarness: %v", err)
+	}
+	defer h.Close()
+	ctx := context.Background()
+
+	res, err := h.FreeAsk(ctx, pedagogy.FreeAskRequest{
+		SessionID: "s1", Question: "TCP 为什么需要三次握手？", EnableWebSearch: true,
+	})
+	if err != nil {
+		t.Fatalf("FreeAsk: %v", err)
+	}
+	if res.Reply == "" || len(res.Citations) != 1 || res.Citations[0].URL != "https://example.com/tcp" {
+		t.Fatalf("Config.Grounder 未透传到 Tutor: %+v", res)
+	}
+	if res.Trace.Grounding == nil || res.Trace.Grounding.Provider != "stub" || len(res.Trace.Grounding.Results) != 1 {
+		t.Fatalf("unexpected grounding trace: %+v", res.Trace.Grounding)
+	}
+	traces := h.RecentTraces(0)
+	if len(traces) != 1 {
+		t.Fatalf("expected 1 trace, got %d", len(traces))
+	}
+	text := FormatTrace(traces[0])
+	for _, want := range []string{"联网查证：stub", "命中 1 条", "耗时"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("FormatTrace missing %q:\n%s", want, text)
+		}
+	}
+
+	warnText := FormatTrace(Trace{Step: pedagogy.StepTrace{
+		Action: "free_ask",
+		Grounding: &grounding.Outcome{
+			Provider: "stub", Warnings: []string{"network down"}, LatencyMs: 12,
+		},
+	}})
+	if !strings.Contains(warnText, "联网查证：stub；命中 0 条；耗时 12 ms") || !strings.Contains(warnText, "警告：network down") {
+		t.Fatalf("FormatTrace grounding warnings missing:\n%s", warnText)
+	}
+
+	// 未注入 Grounder 时按 Grounding.Enabled 自动装配，不阻断自由追问。
+	h2, err := NewHarness(Config{
+		Provider:  &llm.MockProvider{Replies: []llm.MockReply{{Content: "ok"}}},
+		Grounding: grounding.Config{Enabled: true, Provider: "off"},
+	})
+	if err != nil {
+		t.Fatalf("NewHarness auto grounding: %v", err)
+	}
+	defer h2.Close()
+	res2, err := h2.FreeAsk(ctx, pedagogy.FreeAskRequest{Question: "测试自动装配", EnableWebSearch: true})
+	if err != nil || res2.Reply != "ok" || res2.Trace.Grounding == nil {
+		t.Fatalf("auto grounding FreeAsk failed: %+v err=%v", res2, err)
 	}
 }
 

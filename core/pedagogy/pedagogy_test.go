@@ -3,12 +3,14 @@ package pedagogy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	hctx "github.com/xiaomai1011/pedagogy-harness/core/context"
+	"github.com/xiaomai1011/pedagogy-harness/core/grounding"
 	"github.com/xiaomai1011/pedagogy-harness/core/guardrail"
 	"github.com/xiaomai1011/pedagogy-harness/core/llm"
 	"github.com/xiaomai1011/pedagogy-harness/core/memory"
@@ -315,21 +317,28 @@ func TestGiveUpRecordsWeaknessAndExplanation(t *testing.T) {
 }
 
 func TestFreeAskAndSaveWeakness(t *testing.T) {
+	longReply := "高原上水烧不开是因为海拔越高大气压越低，水的沸点随之降低。\n" +
+		strings.Repeat("下面给出完整原理解析与逐步推导：", 40) + "\n" +
+		"```go\nfunc boilAtAltitude(alt float64) float64 {\n\treturn 100 - alt*0.0033\n}\n```"
 	f := setup(t,
-		llm.MockReply{Content: "先想想：海拔升高时，周围空气压强的变化会影响水的沸腾条件吗？"},
+		llm.MockReply{Content: longReply},
 		llm.MockReply{Content: `{"items":[{"seq":1,"criterion":"准确解释「高原烧水」的核心概念或原因","hit":true,"evidence":"e1"},{"seq":2,"criterion":"结合原文片段或备注说明关键细节或应用","hit":true,"evidence":"e2"}],"feedback":"ok"}`},
 	)
 	ctx := context.Background()
 	excerpt := "海拔越高，大气压越低，水的沸点随之降低。在高原上用普通锅很难把水烧到一百摄氏度。"
 
+	// 自由追问已退出考试防剧透模式：可不传 Excerpt，允许完整代码块与长篇理论讲解，不被护栏拦截。
 	res, err := f.tutor.FreeAsk(ctx, FreeAskRequest{
-		SessionID: f.sessionID, SourceID: f.sourceID, Excerpt: excerpt, Question: "为什么高原上水烧不开？",
+		SessionID: f.sessionID, SourceID: f.sourceID, Question: "为什么高原上水烧不开？请给出完整代码示例与推导",
 	})
 	if err != nil {
 		t.Fatalf("FreeAsk: %v", err)
 	}
-	if res.Action != guardrail.ActionPass || res.Reply == "" || res.Trace.Guard == nil || !res.Trace.Guard.Layer1Checked {
+	if res.Action != guardrail.ActionPass || res.Reply != longReply || res.Trace.Guard != nil || res.OffTopic {
 		t.Fatalf("unexpected free ask result: %+v", res)
+	}
+	if !strings.Contains(res.Reply, "```go") || len([]rune(res.Reply)) < 450 {
+		t.Fatalf("long reply should be preserved intact: %q", res.Reply)
 	}
 	if eventTypes(t, f.store, f.sessionID)["free_ask"] != 1 {
 		t.Fatal("expected free_ask event")
@@ -384,6 +393,289 @@ func TestFreeAskAndSaveWeakness(t *testing.T) {
 	}
 	if _, err := os.Stat(saved.SyncedDoc); !os.IsNotExist(err) {
 		t.Fatalf("expected original weakness doc removed, err=%v", err)
+	}
+}
+
+type stubSearcher struct {
+	name    string
+	results []grounding.SearchResult
+	err     error
+	query   string
+}
+
+func (s *stubSearcher) Name() string { return s.name }
+
+func (s *stubSearcher) Search(ctx context.Context, query string, maxResults int) ([]grounding.SearchResult, error) {
+	s.query = query
+	if s.err != nil {
+		return nil, s.err
+	}
+	if maxResults > 0 && len(s.results) > maxResults {
+		return s.results[:maxResults], nil
+	}
+	return s.results, nil
+}
+
+func TestFreeAskWithoutExcerptStreams(t *testing.T) {
+	reply := "水的沸点随气压降低而降低：海拔升高时大气压下降，于是不到 100℃ 水就沸腾了。"
+	f := setup(t, llm.MockReply{Content: reply})
+	var streamed strings.Builder
+	res, err := f.tutor.FreeAsk(context.Background(), FreeAskRequest{
+		SessionID: f.sessionID, SourceID: f.sourceID, Question: "详细讲讲沸点和气压的关系",
+		OnChunk: func(c llm.StreamChunk) error {
+			streamed.WriteString(c.Delta)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("FreeAsk: %v", err)
+	}
+	if res.Reply != reply || streamed.String() != reply {
+		t.Fatalf("stream mismatch: reply=%q streamed=%q", res.Reply, streamed.String())
+	}
+	if res.Action != guardrail.ActionPass || res.OffTopic || res.Trace.Guard != nil {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if len(res.Trace.SelectedChunkIDs) == 0 || res.Trace.SelectedChunkIDs[0] != f.chunkID {
+		t.Fatalf("expected source chunks recalled without excerpt: %v", res.Trace.SelectedChunkIDs)
+	}
+	if !strings.Contains(strings.Join(res.Trace.Plugins, ","), "stream") {
+		t.Fatalf("expected stream plugin: %v", res.Trace.Plugins)
+	}
+	calls := f.mock.Calls()
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 model call, got %d", len(calls))
+	}
+	var sys, user strings.Builder
+	for _, m := range calls[0].Messages {
+		if m.Role == llm.RoleSystem {
+			sys.WriteString(m.TextContent())
+		} else {
+			user.WriteString(m.TextContent())
+		}
+	}
+	if strings.Contains(sys.String(), "绝不一口气讲透答案") || strings.Contains(sys.String(), "绝不直接给出完整答案") {
+		t.Fatalf("free ask should not use exam anti-spoiler discipline: %s", sys.String())
+	}
+	for _, want := range []string{"自由追问", "理论精讲", "完整代码示例", "放弃看答案", "[偏题提示]", "联网参考依据"} {
+		if !strings.Contains(sys.String(), want) {
+			t.Fatalf("free ask system prompt missing %q: %s", want, sys.String())
+		}
+	}
+	if strings.Contains(user.String(), "参考原文片段") {
+		t.Fatalf("empty excerpt should not inject excerpt block: %s", user.String())
+	}
+	if !strings.Contains(user.String(), "学习者问题：详细讲讲沸点和气压的关系") {
+		t.Fatalf("user turn missing question: %s", user.String())
+	}
+}
+
+func TestFreeAskWithGrounding(t *testing.T) {
+	t.Run("citations and context injected", func(t *testing.T) {
+		searcher := &stubSearcher{name: "stub", results: []grounding.SearchResult{
+			{Title: "沸点", URL: "https://example.com/boiling", Snippet: "气压降低时水的沸点降低", Source: "stub"},
+		}}
+		f := setup(t, llm.MockReply{Content: "结合原文与联网资料，气压降低导致沸点下降。"})
+		f.tutor.cfg.Grounder = grounding.NewGrounder(grounding.Config{Enabled: true, Provider: "stub", MaxResults: 3}, searcher)
+		res, err := f.tutor.FreeAsk(context.Background(), FreeAskRequest{
+			SessionID: f.sessionID, SourceID: f.sourceID, Excerpt: "海拔越高，大气压越低，水的沸点随之降低。",
+			Question: "水的沸点与气压是什么关系？", EnableWebSearch: true,
+			ActiveQuestion: "1. 为什么高原上水烧不开？",
+		})
+		if err != nil {
+			t.Fatalf("FreeAsk: %v", err)
+		}
+		if len(res.Citations) != 1 || res.Citations[0].URL != "https://example.com/boiling" || res.Citations[0].Label != "沸点" {
+			t.Fatalf("unexpected citations: %+v", res.Citations)
+		}
+		if res.Trace.Grounding == nil || res.Trace.Grounding.Provider != "stub" || len(res.Trace.Grounding.Results) != 1 {
+			t.Fatalf("unexpected grounding trace: %+v", res.Trace.Grounding)
+		}
+		if !strings.Contains(strings.Join(res.Trace.Plugins, ","), "grounding") {
+			t.Fatalf("expected grounding plugin: %v", res.Trace.Plugins)
+		}
+		if searcher.query == "" {
+			t.Fatal("searcher was not invoked")
+		}
+		calls := f.mock.Calls()
+		var user strings.Builder
+		for _, m := range calls[0].Messages {
+			if m.Role != llm.RoleSystem {
+				user.WriteString(m.TextContent())
+			}
+		}
+		for _, want := range []string{"https://example.com/boiling", "气压降低时水的沸点降低", "联网参考依据", "当前正在闯关的考题", "1. 为什么高原上水烧不开？", "参考原文片段", "学习者问题：水的沸点与气压是什么关系？"} {
+			if !strings.Contains(user.String(), want) {
+				t.Fatalf("free ask user turn missing %q: %s", want, user.String())
+			}
+		}
+	})
+
+	t.Run("search failure does not block reply", func(t *testing.T) {
+		searcher := &stubSearcher{name: "stub", err: errors.New("network down")}
+		f := setup(t, llm.MockReply{Content: "即使联网失败也能基于原文回答。"})
+		f.tutor.cfg.Grounder = grounding.NewGrounder(grounding.Config{Enabled: true, Provider: "stub", MaxResults: 3}, searcher)
+		res, err := f.tutor.FreeAsk(context.Background(), FreeAskRequest{
+			SessionID: f.sessionID, SourceID: f.sourceID, Question: "解释一下气压与沸点", EnableWebSearch: true,
+		})
+		if err != nil {
+			t.Fatalf("FreeAsk should not fail on grounding error: %v", err)
+		}
+		if res.Reply == "" || len(res.Citations) != 0 {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		if res.Trace.Grounding == nil || len(res.Trace.Grounding.Warnings) == 0 {
+			t.Fatalf("expected grounding warnings in trace: %+v", res.Trace.Grounding)
+		}
+	})
+}
+
+func TestFreeAskOffTopicPrefix(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"[偏题提示] 晚饭可以吃番茄牛腩面。", "晚饭可以吃番茄牛腩面。"},
+		{"[偏题提示]：晚饭可以吃番茄牛腩面。", "晚饭可以吃番茄牛腩面。"},
+		{"[偏题提示]: 晚饭可以吃番茄牛腩面。", "晚饭可以吃番茄牛腩面。"},
+		{"【偏题提示】晚饭可以吃番茄牛腩面。", "晚饭可以吃番茄牛腩面。"},
+	}
+	for _, tc := range cases {
+		got, ok := stripOffTopicPrefix(tc.raw)
+		if !ok || got != tc.want {
+			t.Fatalf("stripOffTopicPrefix(%q) = %q, %t; want %q, true", tc.raw, got, ok, tc.want)
+		}
+	}
+	if got, ok := stripOffTopicPrefix("正常回答"); ok || got != "正常回答" {
+		t.Fatalf("normal reply should not be flagged: %q, %t", got, ok)
+	}
+
+	f := setup(t, llm.MockReply{Content: "[偏题提示]：晚饭可以吃番茄牛腩面，祝你胃口好！"})
+	res, err := f.tutor.FreeAsk(context.Background(), FreeAskRequest{
+		SessionID: f.sessionID, SourceID: f.sourceID, Question: "晚饭吃什么？",
+	})
+	if err != nil {
+		t.Fatalf("FreeAsk: %v", err)
+	}
+	if !res.OffTopic || res.Reply != "晚饭可以吃番茄牛腩面，祝你胃口好！" || strings.HasPrefix(res.Reply, "[偏题提示]") {
+		t.Fatalf("unexpected off-topic result: %+v", res)
+	}
+	events, err := f.store.ListEvents(f.sessionID, 0)
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	found := false
+	for _, ev := range events {
+		if ev.EventType != "free_ask" {
+			continue
+		}
+		var payload struct {
+			Reply    string `json:"reply"`
+			OffTopic bool   `json:"off_topic"`
+		}
+		if err := json.Unmarshal([]byte(ev.PayloadJSON), &payload); err != nil {
+			t.Fatalf("unmarshal free_ask payload: %v", err)
+		}
+		if payload.Reply == res.Reply && payload.OffTopic {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("free_ask event missing reply/off_topic: %+v", events)
+	}
+}
+
+func TestFreeAskAndGradeEventsPersistFullPayload(t *testing.T) {
+	firstGrade := `{"items":[{"seq":1,"criterion":"达特茅斯学院","status":"hit","hit":true,"credit":1.0,"evidence":"e1"},{"seq":2,"criterion":"1956年","status":"miss","hit":false,"credit":0.0,"evidence":"e2"}],"feedback":"再想想年份。"}`
+	secondGrade := `{"items":[{"seq":2,"criterion":"1956年","status":"hit","hit":true,"credit":1.0,"evidence":"e2"}],"feedback":"补答正确。"}`
+	f := setup(t,
+		llm.MockReply{Content: "自由追问的完整回复。"},
+		llm.MockReply{Content: checkQuestionJSON},
+		llm.MockReply{Content: firstGrade},
+		llm.MockReply{Content: secondGrade},
+	)
+	ctx := context.Background()
+
+	freeRes, err := f.tutor.FreeAsk(ctx, FreeAskRequest{
+		SessionID: f.sessionID, SourceID: f.sourceID, Question: "解释气压与沸点",
+	})
+	if err != nil {
+		t.Fatalf("FreeAsk: %v", err)
+	}
+	if freeRes.Reply == "" {
+		t.Fatal("empty free ask reply")
+	}
+	if _, err := f.tutor.AskQuestion(ctx, AskQuestionRequest{SessionID: f.sessionID, KPID: f.kpID}); err != nil {
+		t.Fatalf("AskQuestion: %v", err)
+	}
+	first, err := f.tutor.SubmitAnswer(ctx, SubmitAnswerRequest{
+		SessionID: f.sessionID, KPID: f.kpID, Answer: "  达特茅斯学院  ",
+	})
+	if err != nil {
+		t.Fatalf("SubmitAnswer first: %v", err)
+	}
+	second, err := f.tutor.SubmitAnswer(ctx, SubmitAnswerRequest{
+		SessionID: f.sessionID, KPID: f.kpID, Answer: "1956年", IsRetry: true, PassedSeqs: first.PassedSeqs,
+	})
+	if err != nil {
+		t.Fatalf("SubmitAnswer second: %v", err)
+	}
+	if second.WeaknessID == "" {
+		t.Fatal("expected weakness id on retry pass")
+	}
+
+	events, err := f.store.ListEvents(f.sessionID, 0)
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	type freeAskPayload struct {
+		SourceID  string            `json:"source_id"`
+		Excerpt   string            `json:"excerpt"`
+		Question  string            `json:"question"`
+		Reply     string            `json:"reply"`
+		Citations []memory.Citation `json:"citations"`
+		OffTopic  bool              `json:"off_topic"`
+		Action    guardrail.Action  `json:"action"`
+	}
+	type gradePayload struct {
+		Answer     string `json:"answer"`
+		IsRetry    bool   `json:"is_retry"`
+		CanRetry   bool   `json:"can_retry"`
+		PassedSeqs []int  `json:"passed_seqs"`
+		MissedSeqs []int  `json:"missed_seqs"`
+	}
+	var freeFound bool
+	var grades []gradePayload
+	for _, ev := range events {
+		switch ev.EventType {
+		case "free_ask":
+			var p freeAskPayload
+			if err := json.Unmarshal([]byte(ev.PayloadJSON), &p); err != nil {
+				t.Fatalf("unmarshal free_ask: %v", err)
+			}
+			if p.Reply == freeRes.Reply && p.Question == "解释气压与沸点" && p.SourceID == f.sourceID && p.Action == guardrail.ActionPass && !p.OffTopic {
+				freeFound = true
+			}
+		case "grade":
+			var p gradePayload
+			if err := json.Unmarshal([]byte(ev.PayloadJSON), &p); err != nil {
+				t.Fatalf("unmarshal grade: %v", err)
+			}
+			grades = append(grades, p)
+		}
+	}
+	if !freeFound {
+		t.Fatalf("free_ask event missing reply/citations/off_topic/action: %+v", events)
+	}
+	if len(grades) != 2 {
+		t.Fatalf("expected 2 grade events, got %d", len(grades))
+	}
+	g1, g2 := grades[0], grades[1]
+	if g1.Answer != "达特茅斯学院" || g1.IsRetry || !g1.CanRetry || len(g1.PassedSeqs) != 1 || g1.PassedSeqs[0] != 1 || len(g1.MissedSeqs) != 1 || g1.MissedSeqs[0] != 2 {
+		t.Fatalf("unexpected first grade payload: %+v", g1)
+	}
+	if g2.Answer != "1956年" || !g2.IsRetry || g2.CanRetry || len(g2.PassedSeqs) != 2 || len(g2.MissedSeqs) != 0 {
+		t.Fatalf("unexpected second grade payload: %+v", g2)
 	}
 }
 

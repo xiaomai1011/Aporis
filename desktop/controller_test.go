@@ -294,8 +294,19 @@ func TestControllerEndToEndFlow(t *testing.T) {
 	st.SubmitAnswerAsync()
 	settle(st)
 	verdictMsg := lastMessage(st)
-	if verdictMsg.Role != "verdict" || !strings.Contains(verdictMsg.Body, "used_hint_L1") {
-		t.Fatalf("评分结果应记录用过提示原因: %+v", verdictMsg)
+	if verdictMsg.Role != "verdict" {
+		t.Fatalf("评分结果角色不符: %+v", verdictMsg)
+	}
+	for _, forbidden := range []string{"裁决：", "independent_mastery", "used_hint_L1", "要点命中", "已归档解决"} {
+		if strings.Contains(verdictMsg.Body, forbidden) {
+			t.Fatalf("主气泡不应输出技术细节 %q: %s", forbidden, verdictMsg.Body)
+		}
+	}
+	if !strings.Contains(verdictMsg.Body, "本次使用了提示") {
+		t.Fatalf("用过提示通过时应给出人话盲区说明: %s", verdictMsg.Body)
+	}
+	if !strings.Contains(st.StatusBanner, "used_hint_L1") && !strings.Contains(st.LatestTraceText(), "used_hint_L1") {
+		t.Fatalf("状态栏或 Harness 透视应准确记录 used_hint_L1: banner=%q trace=%s", st.StatusBanner, st.LatestTraceText())
 	}
 	kpAfter, _ := st.SelectedKP()
 	if kpAfter.Status != memory.StatusWeakness {
@@ -470,6 +481,7 @@ func TestFreeAskSelectionAndSaveWeakness(t *testing.T) {
 
 	st.LoadSampleMaterialAsync()
 	settle(st)
+	st.EnableWebSearch = false
 
 	text := st.SourceEditor.Buffer.String()
 	needle := "TCP 建立连接"
@@ -772,23 +784,27 @@ func TestFormatVerdictBodyDoesNotLeakMissedAnswers(t *testing.T) {
 	if strings.Contains(body, secret) || strings.Contains(body, "另一条标准答案全文") {
 		t.Fatalf("verdict body leaked missed must-hit answers: %s", body)
 	}
-	if !strings.Contains(body, "要点命中 1/3（得分 33%）") {
-		t.Fatalf("verdict body missing score summary: %s", body)
-	}
-	if !strings.Contains(body, "尚有 2 条必答要点未完整覆盖") || !strings.Contains(body, "Harness 透视") {
-		t.Fatalf("verdict body missing guidance: %s", body)
-	}
-	if !strings.Contains(body, "裁决：盲区（rubric_miss）") {
-		t.Fatalf("verdict body missing reason code: %s", body)
+	for _, forbidden := range []string{"要点命中", "裁决：", "rubric_miss", "independent_mastery", "已归档解决", "尚有"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("verdict body should not expose technical detail %q: %s", forbidden, body)
+		}
 	}
 	if strings.Contains(body, "已记录盲区 ID：") || strings.Contains(body, res.WeaknessID) {
 		t.Fatalf("verdict body should not expose raw weakness UUID: %s", body)
 	}
 
-	mastered := res
-	mastered.Outcome.NewStatus = memory.StatusMastered
-	if body := formatVerdictBody(mastered); strings.Contains(body, "尚有") {
-		t.Fatalf("mastered verdict should not show missed summary: %s", body)
+	// 无反馈、无逐项清单时给出极简兜底文案。
+	empty := pedagogy.AnswerResult{
+		Verdict: guardrail.GradeVerdict{Passed: false},
+		Outcome: pedagogy.MasteryOutcome{NewStatus: memory.StatusWeakness, Reason: "rubric_miss"},
+	}
+	if got := formatVerdictBody(empty); got != "尚未完整命中要点，可在右侧「Harness 透视」查看明细。" {
+		t.Fatalf("未通过兜底文案不符: %q", got)
+	}
+	empty.Verdict.Passed = true
+	empty.Outcome.NewStatus = memory.StatusMastered
+	if got := formatVerdictBody(empty); got != "回答准确，已独立掌握。" {
+		t.Fatalf("通过兜底文案不符: %q", got)
 	}
 }
 
@@ -971,11 +987,14 @@ func TestFormatVerdictBodyRendersChecklistWithoutLeakingExpected(t *testing.T) {
 		"- ❌ 首次举办年份（未完整答出）",
 		"- ◐ 会议主题（部分命中，可再补全细节）",
 		"补答 1 次（已 ✅ 项自动保留，无需重打）",
-		"要点命中 1/3",
-		"裁决：盲区（rubric_miss）",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("verdict body missing %q: %s", want, body)
+		}
+	}
+	for _, forbidden := range []string{"要点命中", "裁决：", "rubric_miss", "independent_mastery", "已归档解决"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("verdict body should not expose technical detail %q: %s", forbidden, body)
 		}
 	}
 	for _, leak := range []string{"达特茅斯学院", "1956年", "人工智能"} {
@@ -987,14 +1006,19 @@ func TestFormatVerdictBodyRendersChecklistWithoutLeakingExpected(t *testing.T) {
 	kept := res
 	kept.CanRetry = false
 	kept.IsRetry = true
+	kept.Verdict.Passed = true
 	kept.Outcome.Reason = "passed_on_retry"
 	kept.Verdict.ItemResults = []guardrail.RubricItemResult{
 		{Seq: 1, Ask: "研讨会举办地", Criterion: "达特茅斯学院", Hit: true, Credit: 1.0, Evidence: "首轮已命中（自动保留）", MustHit: true},
 		{Seq: 2, Ask: "首次举办年份", Criterion: "1956年", Hit: true, Credit: 1.0, MustHit: true},
 	}
 	keptBody := formatVerdictBody(kept)
-	if !strings.Contains(keptBody, "- ✅ 研讨会举办地（首轮已命中）") || !strings.Contains(keptBody, "补答全对") {
+	if !strings.Contains(keptBody, "- ✅ 研讨会举办地（首轮已命中）") ||
+		!strings.Contains(keptBody, "补答已全对，已记入盲区清单，后续可一键复测拿「独立掌握」。") {
 		t.Fatalf("retry verdict body missing preserved mark/warm feedback: %s", keptBody)
+	}
+	if strings.Contains(keptBody, "裁决：") || strings.Contains(keptBody, "passed_on_retry") || strings.Contains(keptBody, "要点命中") {
+		t.Fatalf("retry verdict body should not expose technical detail: %s", keptBody)
 	}
 	if strings.Contains(keptBody, "达特茅斯学院") || strings.Contains(keptBody, "1956年") {
 		t.Fatalf("retry verdict body leaked expected answer: %s", keptBody)
@@ -1057,10 +1081,18 @@ func TestControllerRetryFlowPartialThenRetry(t *testing.T) {
 		t.Fatalf("补答通过后应关闭补答: pending=%v passed=%v", st.PendingRetry, st.RetryPassedSeqs)
 	}
 	retryBody := lastMessage(st).Body
-	for _, want := range []string{"- ✅ 核心机制（首轮已命中）", "- ✅ 实际作用（已命中）", "补答全对", "passed_on_retry"} {
+	for _, want := range []string{"- ✅ 核心机制（首轮已命中）", "- ✅ 实际作用（已命中）", "补答已全对"} {
 		if !strings.Contains(retryBody, want) {
 			t.Fatalf("补答正文缺少 %q: %s", want, retryBody)
 		}
+	}
+	for _, forbidden := range []string{"裁决：", "passed_on_retry", "independent_mastery", "要点命中", "已归档解决"} {
+		if strings.Contains(retryBody, forbidden) {
+			t.Fatalf("补答主气泡不应输出技术细节 %q: %s", forbidden, retryBody)
+		}
+	}
+	if !strings.Contains(st.LatestTraceText(), "passed_on_retry") {
+		t.Fatalf("Harness 透视应记录 passed_on_retry: %s", st.LatestTraceText())
 	}
 	if len(st.Weaknesses) != 1 || st.Weaknesses[0].ID != weaknessID {
 		t.Fatalf("补答后不应重复插入盲区: before=%q after=%+v", weaknessID, st.Weaknesses)
@@ -1078,5 +1110,415 @@ func TestControllerRetryFlowPartialThenRetry(t *testing.T) {
 	kpAfter, _ := st.SelectedKP()
 	if kpAfter.Status != memory.StatusWeakness {
 		t.Fatalf("补答通过仍应保持盲区状态，实际 %q", kpAfter.Status)
+	}
+}
+
+const secondMaterialMarkdown = `# 操作系统基础
+
+本资料介绍进程调度与虚拟内存两个主题。
+
+## 进程调度
+
+时间片轮转调度让每个就绪进程轮流使用 CPU 时间片，保证公平性。
+
+## 虚拟内存
+
+虚拟内存通过页表把逻辑地址映射到物理页框，并由缺页中断按需换入页面。
+`
+
+func TestSourceSessionsIsolationAndRestartRecovery(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+
+	// 资料 A：导入并完成一轮考察题作答。
+	st.LoadSampleMaterialAsync()
+	settle(st)
+	sourceA := st.SelectedSourceID
+	if sourceA == "" || st.ActiveSession == nil {
+		t.Fatalf("资料 A 导入状态不符: source=%q session=%+v", sourceA, st.ActiveSession)
+	}
+	sessionA := st.ActiveSession.ID
+	tcpKP, ok := findKPByTitle(st, "TCP")
+	if !ok {
+		t.Fatalf("未找到 TCP 考点: %+v", st.KnowledgePoints)
+	}
+	st.SelectKP(tcpKP.ID)
+	st.AskQuestionAsync()
+	settle(st)
+	st.AnswerInput = "客户端发送 SYN，服务端回复 SYN+ACK，客户端再发送 ACK 确认。"
+	st.SubmitAnswerAsync()
+	settle(st)
+	aCount := len(st.Messages)
+	if aCount < 3 {
+		t.Fatalf("资料 A 对话消息不足: %d", aCount)
+	}
+	aQuestion := ""
+	for i := range st.Messages {
+		m := &st.Messages[i]
+		if m.Role == "tutor" && m.Title == "考察题" {
+			aQuestion = m.Body
+		}
+	}
+	if !strings.Contains(aQuestion, "TCP") {
+		t.Fatalf("资料 A 考察题未记录: %q", aQuestion)
+	}
+
+	// 资料 B：导入后应有独立的新会话与干净对话。
+	st.importBytesAsync("第二份资料.md", []byte(secondMaterialMarkdown), "正在导入第二份资料…")
+	settle(st)
+	sourceB := st.SelectedSourceID
+	if sourceB == "" || sourceB == sourceA {
+		t.Fatalf("资料 B 未正确选中: A=%q B=%q", sourceA, sourceB)
+	}
+	if st.ActiveSession == nil || st.ActiveSession.ID == sessionA {
+		t.Fatalf("资料 B 应使用独立新会话: %+v", st.ActiveSession)
+	}
+	sessionB := st.ActiveSession.ID
+	if len(st.SourceSessions) == 0 || st.SourceSessions[0].ID != sessionB {
+		t.Fatalf("资料 B SourceSessions 未刷新: %+v", st.SourceSessions)
+	}
+	for i := range st.Messages {
+		m := &st.Messages[i]
+		if strings.Contains(m.Body, aQuestion) || strings.Contains(m.Body, "TCP") {
+			t.Fatalf("资料 B 对话串入了资料 A 的内容: %+v", m)
+		}
+	}
+
+	// 切回资料 A：恢复 A 的完整对话。
+	st.SelectSource(sourceA)
+	if st.ActiveSession == nil || st.ActiveSession.ID != sessionA {
+		t.Fatalf("切回资料 A 未恢复原会话: %+v", st.ActiveSession)
+	}
+	if len(st.SourceSessions) == 0 || st.SourceSessions[0].ID != sessionA {
+		t.Fatalf("切回资料 A SourceSessions 不符: %+v", st.SourceSessions)
+	}
+	if len(st.Messages) != aCount {
+		t.Fatalf("切回资料 A 消息数 = %d, want %d", len(st.Messages), aCount)
+	}
+	foundQuestion, foundVerdict := false, false
+	for i := range st.Messages {
+		m := &st.Messages[i]
+		if m.Role == "tutor" && m.Title == "考察题" && strings.Contains(m.Body, "TCP") {
+			foundQuestion = true
+		}
+		if m.Role == "verdict" && m.Title == "评分结果" {
+			foundVerdict = true
+		}
+	}
+	if !foundQuestion || !foundVerdict {
+		t.Fatalf("资料 A 对话未完整恢复: question=%v verdict=%v", foundQuestion, foundVerdict)
+	}
+
+	// 关闭并重新打开同一配置目录：从 SQLite events 还原资料 A 历史。
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	st2, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatalf("NewAppState(restart): %v", err)
+	}
+	defer st2.Close()
+	st2.SelectSource(sourceA)
+	if st2.ActiveSession == nil || st2.ActiveSession.ID != sessionA {
+		t.Fatalf("重启后未恢复资料 A 会话: %+v", st2.ActiveSession)
+	}
+	foundQuestion, foundVerdict, foundAnswer := false, false, false
+	for i := range st2.Messages {
+		m := &st2.Messages[i]
+		switch {
+		case m.Role == "tutor" && m.Title == "考察题" && strings.Contains(m.Body, "TCP"):
+			foundQuestion = true
+		case m.Role == "verdict" && m.Title == "评分结果" && strings.Contains(m.Body, "回答覆盖了主要评分要点"):
+			foundVerdict = true
+		case m.Role == "user" && m.Title == "我的作答":
+			foundAnswer = true
+		}
+	}
+	if !foundQuestion || !foundVerdict || !foundAnswer {
+		t.Fatalf("重启后 SQLite events 还原不完整: question=%v verdict=%v answer=%v messages=%+v",
+			foundQuestion, foundVerdict, foundAnswer, st2.Messages)
+	}
+	if len(st2.ActiveCheckItems) == 0 {
+		t.Fatal("重启恢复后应同步恢复 ActiveCheckItems")
+	}
+}
+
+func TestStartNewSourceSessionAndSelectSession(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+
+	st.LoadSampleMaterialAsync()
+	settle(st)
+	if st.ActiveSession == nil {
+		t.Fatal("导入后未创建学习会话")
+	}
+	session1 := st.ActiveSession.ID
+	tcpKP, ok := findKPByTitle(st, "TCP")
+	if !ok {
+		t.Fatalf("未找到 TCP 考点: %+v", st.KnowledgePoints)
+	}
+	st.SelectKP(tcpKP.ID)
+	st.AskQuestionAsync()
+	settle(st)
+	originalCount := len(st.Messages)
+	if originalCount < 2 || len(st.ActiveCheckItems) == 0 {
+		t.Fatalf("旧会话状态不符: messages=%d checkItems=%d", originalCount, len(st.ActiveCheckItems))
+	}
+
+	st.StartNewSourceSession("")
+	if st.ActiveSession == nil || st.ActiveSession.ID == session1 {
+		t.Fatalf("StartNewSourceSession 未创建新会话: %+v", st.ActiveSession)
+	}
+	session2 := st.ActiveSession.ID
+	if len(st.Messages) != 0 || st.PendingRetry || len(st.RetryPassedSeqs) != 0 || len(st.ActiveCheckItems) != 0 ||
+		st.CurrentHintLevel != 0 || st.StreamingText != "" || st.AnswerInput != "" {
+		t.Fatalf("新会话主画布未清空: messages=%d pending=%v items=%d hint=%d streaming=%q answer=%q",
+			len(st.Messages), st.PendingRetry, len(st.ActiveCheckItems), st.CurrentHintLevel, st.StreamingText, st.AnswerInput)
+	}
+	if st.ActiveTab != TabWorkbench || st.StatusBanner != "已开启新对话" {
+		t.Fatalf("新会话导航/状态不符: tab=%q banner=%q", st.ActiveTab, st.StatusBanner)
+	}
+	if len(st.SourceSessions) != 2 || st.SourceSessions[0].ID != session2 || st.SourceSessions[1].ID != session1 {
+		t.Fatalf("SourceSessions 排序不符: %+v", st.SourceSessions)
+	}
+
+	st.SelectSession(session1)
+	if st.ActiveSession == nil || st.ActiveSession.ID != session1 {
+		t.Fatalf("SelectSession 未切换回旧会话: %+v", st.ActiveSession)
+	}
+	if len(st.Messages) != originalCount {
+		t.Fatalf("SelectSession 恢复消息数 = %d, want %d", len(st.Messages), originalCount)
+	}
+	foundQuestion := false
+	for i := range st.Messages {
+		m := &st.Messages[i]
+		if m.Role == "tutor" && m.Title == "考察题" && strings.Contains(m.Body, "TCP") {
+			foundQuestion = true
+		}
+	}
+	if !foundQuestion {
+		t.Fatalf("SelectSession 未找回原考察题: %+v", st.Messages)
+	}
+	if len(st.ActiveCheckItems) == 0 {
+		t.Fatal("SelectSession 应恢复 ActiveCheckItems")
+	}
+	if st.ActiveTab != TabWorkbench || st.StatusBanner != "已切换至历史对话" {
+		t.Fatalf("SelectSession 导航/状态不符: tab=%q banner=%q", st.ActiveTab, st.StatusBanner)
+	}
+}
+
+func TestFreeAskWithoutExcerptAndOffTopicExcludedFromHistory(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	defer st.Close()
+	st.EnableWebSearch = false
+
+	st.LoadSampleMaterialAsync()
+	settle(st)
+	if got := strings.TrimSpace(st.SelectedEditorText()); got != "" || strings.TrimSpace(st.FreeAskExcerpt) != "" {
+		t.Fatalf("测试前置应无选中片段: selection=%q excerpt=%q", got, st.FreeAskExcerpt)
+	}
+
+	var invalidations atomic.Int32
+	st.SetInvalidate(func() { invalidations.Add(1) })
+	before := invalidations.Load()
+	st.FreeAskQuestion = "TCP 三次握手为什么不是两次？"
+	st.FreeAskAsync()
+	settle(st)
+	if st.ErrorBanner != "" {
+		t.Fatalf("无片段自由追问不应报错: %s", st.ErrorBanner)
+	}
+	if st.FreeAskQuestion != "" {
+		t.Fatalf("提交后应清空 FreeAskQuestion: %q", st.FreeAskQuestion)
+	}
+	if invalidations.Load() <= before+5 {
+		t.Fatalf("自由追答应流式触发多次界面刷新，实际增量 %d", invalidations.Load()-before)
+	}
+	reply := lastMessage(st)
+	if reply.Role != "tutor" || reply.Title != "自由追问" || reply.Badge != "" || reply.SkipHistory {
+		t.Fatalf("正常自由追问回复不符: %+v", reply)
+	}
+	if !strings.Contains(reply.Body, "理论要点") || !strings.Contains(reply.Body, "```go") {
+		t.Fatalf("离线 Mock 应返回理论 + 代码示例解释: %s", reply.Body)
+	}
+	foundNormalInHistory := false
+	for _, turn := range st.buildContextHistory() {
+		if strings.Contains(turn.Content, "为什么不是两次") {
+			foundNormalInHistory = true
+		}
+	}
+	if !foundNormalInHistory {
+		t.Fatal("正常自由追问应进入学习上下文历史")
+	}
+
+	// 通过 OpenAI 兼容桩模拟模型输出 [偏题提示]。
+	content := "[偏题提示] 这个问题与当前资料无关，建议回到计算机网络主题继续学习。"
+	payload, err := json.Marshal(map[string]any{
+		"choices": []map[string]any{{
+			"message":       map[string]any{"role": "assistant", "content": content},
+			"finish_reason": "stop",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+	st.Cfg.ProviderMode = "openai"
+	st.Cfg.BaseURL = srv.URL + "/v1"
+	st.Cfg.Model = "test-model"
+	st.Cfg.SupportsVision = "no"
+	if err := st.ReloadHarness(); err != nil {
+		t.Fatalf("ReloadHarness: %v", err)
+	}
+
+	st.FreeAskQuestion = "帮我写一张周末请假条"
+	st.FreeAskAsync()
+	settle(st)
+	if st.ErrorBanner != "" {
+		t.Fatalf("偏题自由追问出错: %s", st.ErrorBanner)
+	}
+	n := len(st.Messages)
+	if n < 2 {
+		t.Fatalf("偏题自由追问消息不足: %d", n)
+	}
+	offUser := &st.Messages[n-2]
+	offReply := &st.Messages[n-1]
+	if offUser.Role != "user" || offUser.Title != "自由追问" || !offUser.SkipHistory {
+		t.Fatalf("偏题用户消息应标记 SkipHistory: %+v", offUser)
+	}
+	if offReply.Role != "tutor" || offReply.Title != "自由追问" || !offReply.SkipHistory || offReply.Badge != "偏题提示" {
+		t.Fatalf("偏题回复标记不符: %+v", offReply)
+	}
+	if strings.Contains(offReply.Body, "[偏题提示]") {
+		t.Fatalf("偏题回复不应保留原始前缀: %s", offReply.Body)
+	}
+	if !strings.Contains(offReply.Body, "超出当前资料范围") {
+		t.Fatalf("偏题回复缺少轻提示: %s", offReply.Body)
+	}
+	for _, turn := range st.buildContextHistory() {
+		if strings.Contains(turn.Content, "周末请假条") || strings.Contains(turn.Content, "与当前资料无关") {
+			t.Fatalf("偏题对话不应进入下一轮上下文历史: %+v", turn)
+		}
+	}
+}
+
+func TestWebSearchConfigAndSecretBoundary(t *testing.T) {
+	// 旧配置兼容：缺少联网字段时默认开启 auto。
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"provider_mode":"mock"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := LoadAppConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadAppConfig(legacy): %v", err)
+	}
+	if !legacy.WebSearchEnabled || legacy.WebSearchProvider != "auto" {
+		t.Fatalf("旧配置兼容默认值不符: %+v", legacy)
+	}
+	norm := normalizeAppConfig(AppConfig{ProviderMode: "mock"}, dir)
+	if !norm.WebSearchEnabled || norm.WebSearchProvider != "auto" {
+		t.Fatalf("normalizeConfig 空 provider 应回退 auto 并开启: %+v", norm)
+	}
+	if err := os.WriteFile(cfgPath, []byte(`{"provider_mode":"mock","web_search_provider":"off","web_search_enabled":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	offCfg, err := LoadAppConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadAppConfig(off): %v", err)
+	}
+	if offCfg.WebSearchProvider != "off" || offCfg.WebSearchEnabled {
+		t.Fatalf("provider=off 应关闭联网: %+v", offCfg)
+	}
+	if err := os.WriteFile(cfgPath, []byte(`{"provider_mode":"mock","web_search_provider":"bogus","web_search_enabled":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badCfg, err := LoadAppConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadAppConfig(invalid): %v", err)
+	}
+	if badCfg.WebSearchProvider != "auto" {
+		t.Fatalf("非法 provider 应回退 auto: %+v", badCfg)
+	}
+	if err := os.Remove(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+
+	secrets := newMemorySecretStore()
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: secrets})
+	if err != nil {
+		t.Fatalf("NewAppState: %v", err)
+	}
+	if !st.EnableWebSearch || !st.Cfg.WebSearchEnabled || st.Cfg.WebSearchProvider != "auto" || st.WebSearchKeySaved {
+		t.Fatalf("联网默认状态不符: enable=%v cfg=%+v saved=%v", st.EnableWebSearch, st.Cfg, st.WebSearchKeySaved)
+	}
+	secret := "tvly-test-secret-must-not-appear-in-config"
+	st.WebSearchKeyInput = secret
+	st.SaveSettings()
+	if st.ErrorBanner != "" {
+		t.Fatalf("SaveSettings: %s", st.ErrorBanner)
+	}
+	if !st.WebSearchKeySaved || st.WebSearchKeyInput != "" {
+		t.Fatalf("保存搜索密钥后状态不符: saved=%v input=%q", st.WebSearchKeySaved, st.WebSearchKeyInput)
+	}
+	if got, err := secrets.Get(webSearchSecretKey); err != nil || got != secret {
+		t.Fatalf("凭据存储中的搜索密钥不符: got=%q err=%v", got, err)
+	}
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("读取 config.json: %v", err)
+	}
+	if strings.Contains(string(data), secret) {
+		t.Fatal("config.json 绝不应出现明文联网搜索密钥")
+	}
+	if !strings.Contains(string(data), `"web_search_provider": "auto"`) || !strings.Contains(string(data), `"web_search_enabled": true`) {
+		t.Fatalf("config.json 应持久化联网搜索配置: %s", data)
+	}
+	st.Close()
+
+	st2, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: secrets})
+	if err != nil {
+		t.Fatalf("NewAppState(restart): %v", err)
+	}
+	defer st2.Close()
+	if !st2.WebSearchKeySaved || !st2.EnableWebSearch {
+		t.Fatalf("重启后应恢复搜索密钥标记与联网开关: saved=%v enable=%v", st2.WebSearchKeySaved, st2.EnableWebSearch)
+	}
+	st2.ToggleWebSearch()
+	if st2.EnableWebSearch || st2.Cfg.WebSearchEnabled {
+		t.Fatalf("ToggleWebSearch 关闭未生效: enable=%v cfg=%v", st2.EnableWebSearch, st2.Cfg.WebSearchEnabled)
+	}
+	if loaded, err := LoadAppConfig(dir); err != nil || loaded.WebSearchEnabled {
+		t.Fatalf("关闭联网应持久化: %+v err=%v", loaded, err)
+	}
+	st2.ToggleWebSearch()
+	if !st2.EnableWebSearch || !st2.Cfg.WebSearchEnabled {
+		t.Fatalf("ToggleWebSearch 开启未生效: enable=%v cfg=%v", st2.EnableWebSearch, st2.Cfg.WebSearchEnabled)
+	}
+	st2.ClearWebSearchKey()
+	if st2.WebSearchKeySaved || st2.WebSearchKeyInput != "" {
+		t.Fatalf("ClearWebSearchKey 后状态不符: saved=%v input=%q", st2.WebSearchKeySaved, st2.WebSearchKeyInput)
+	}
+	if got, _ := secrets.Get(webSearchSecretKey); got != "" {
+		t.Fatalf("ClearWebSearchKey 后凭据应被清除: %q", got)
+	}
+	data, _ = os.ReadFile(cfgPath)
+	if strings.Contains(string(data), secret) {
+		t.Fatal("清除密钥后 config.json 仍不应出现明文密钥")
 	}
 }
