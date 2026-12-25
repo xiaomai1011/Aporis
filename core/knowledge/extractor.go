@@ -28,9 +28,10 @@ func NewExtractor(provider llm.Provider) *Extractor {
 }
 
 type rawExtraction struct {
-	Subject         string        `json:"subject"`
-	KnowledgePoints []rawPoint    `json:"knowledge_points"`
-	QuickRefCards   []rawQuickRef `json:"quickref_cards"`
+	Intro           json.RawMessage `json:"intro"`
+	Subject         string          `json:"subject"`
+	KnowledgePoints []rawPoint      `json:"knowledge_points"`
+	QuickRefCards   []rawQuickRef   `json:"quickref_cards"`
 }
 type rawPoint struct {
 	Title         string      `json:"title"`
@@ -73,6 +74,11 @@ func (e *Extractor) validateInput(in *ingest.Result) error {
 func (e *Extractor) Extract(ctx context.Context, in *ingest.Result, opts ExtractOptions) (*ExtractionResult, error) {
 	if err := e.validateInput(in); err != nil {
 		return nil, err
+	}
+	// Chinese slide decks include repeated page headers and multibyte text.
+	// Keep a bounded PDF budget while preserving any explicit caller limit.
+	if opts.MaxPromptBytes <= 0 && in.Source.SourceType == ingest.TypePDF {
+		opts.MaxPromptBytes = 32 * 1024
 	}
 	opts = opts.normalized()
 	warnings := make([]string, 0, len(in.Warnings))
@@ -119,13 +125,18 @@ func (e *Extractor) Extract(ctx context.Context, in *ingest.Result, opts Extract
 	subject := resolveSubject(opts.SubjectHint, raw.Subject, in.Source.Subject)
 	points := buildPoints(in, raw.KnowledgePoints, subject, chunks, opts, &warnings)
 	cards, cardIdx := buildQuickRefCards(in, raw.QuickRefCards, points, subject, chunks, opts, &warnings)
-	if opts.Grounder != nil && shouldGroundQuickRef(in, chunks, opts.WebGroundingMode) {
+	if opts.Grounder != nil && shouldGroundQuickRef(opts.WebGroundingMode) {
 		groundQuickRefCards(ctx, opts.Grounder, cards, subject, &warnings)
 	}
 
 	src := in.Source
 	src.Subject = subject
+	var intro LessonIntro
+	if err := json.Unmarshal(raw.Intro, &intro); err != nil {
+		intro = LessonIntro{}
+	}
 	return &ExtractionResult{
+		Intro:         intro,
 		Subject:       subject,
 		Source:        src,
 		Points:        points,
@@ -144,48 +155,28 @@ func (e *Extractor) ExtractAndSave(ctx context.Context, store *memory.Store, in 
 	if store == nil {
 		return nil, errors.New("记忆库 store 不能为空")
 	}
-	opts = opts.normalized()
-
 	src := in.Source
 	if strings.TrimSpace(src.Subject) == "" && strings.TrimSpace(opts.SubjectHint) != "" {
 		src.Subject = strings.TrimSpace(opts.SubjectHint)
 	}
-	savedSrc, err := store.SaveSource(src)
-	if err != nil {
-		return nil, fmt.Errorf("保存资料失败: %w", err)
-	}
-
+	// Allocate chunk IDs before asking the model. On a timeout or invalid
+	// response, leave both new and previously imported lessons untouched.
 	work := *in
-	work.Source = savedSrc
-	if len(in.Chunks) > 0 {
-		chunksIn := make([]memory.Chunk, len(in.Chunks))
-		copy(chunksIn, in.Chunks)
-		for i := range chunksIn {
-			chunksIn[i].SourceID = savedSrc.ID
-		}
-		if err := store.SaveChunks(savedSrc.ID, chunksIn); err != nil {
-			return nil, fmt.Errorf("保存切片失败: %w", err)
-		}
-		savedChunks, err := store.ListChunks(savedSrc.ID)
-		if err != nil {
-			return nil, fmt.Errorf("读取已保存切片失败: %w", err)
-		}
-		work.Chunks = savedChunks
-	} else {
-		work.Chunks = nil
-	}
-
+	work.Source = src
+	work.Chunks = assignChunkIDs(prepareChunksForSource(in.Chunks, src.ID))
 	result, err := e.Extract(ctx, &work, opts)
 	if err != nil {
 		return nil, err
 	}
-	if savedSrc.Subject != result.Subject {
-		savedSrc.Subject = result.Subject
-		updated, err := store.SaveSource(savedSrc)
-		if err != nil {
-			return nil, fmt.Errorf("更新资料学科失败: %w", err)
+	src.Subject = result.Subject
+	savedSrc, err := store.SaveSource(src)
+	if err != nil {
+		return nil, fmt.Errorf("保存资料失败: %w", err)
+	}
+	if len(work.Chunks) > 0 {
+		if err := store.SaveChunks(savedSrc.ID, work.Chunks); err != nil {
+			return nil, fmt.Errorf("保存切片失败: %w", err)
 		}
-		savedSrc = updated
 	}
 	result.Source = savedSrc
 
@@ -258,23 +249,11 @@ func sortedChunks(chunks []memory.Chunk) []memory.Chunk {
 	return out
 }
 
-// shouldGroundQuickRef 判断是否应为速查卡触发按需联网查证。
-func shouldGroundQuickRef(in *ingest.Result, chunks []memory.Chunk, mode string) bool {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "off":
-		return false
-	case "always":
-		return true
-	}
-	// "" / "auto"（以及未知值）按启发式：图片素材或精简短资料触发。
-	if in != nil && in.Image != nil {
-		return true
-	}
-	total := 0
-	for _, ch := range chunks {
-		total += utf8.RuneCountInString(ch.Content)
-	}
-	return total < 600
+// shouldGroundQuickRef 判断是否应为速查卡触发联网查证。
+// 默认（"" / "auto"）不自动外搜：短讲义、图片等普通导入都只使用本地资料；
+// 仅显式 "always" 才触发外部搜索，保留内核显式搜索语义。
+func shouldGroundQuickRef(mode string) bool {
+	return strings.ToLower(strings.TrimSpace(mode)) == "always"
 }
 
 const maxGroundedQuickRefCards = 3
@@ -354,13 +333,14 @@ func truncateUTF8(s string, maxBytes int) (string, bool) {
 func buildSystemPrompt(opts ExtractOptions) string {
 	prompt := `你是一名严谨的学科教研专家与知识抽取助手。请根据用户提供的学习资料抽取核心考点、隐藏评分要点（rubric）与精简易懂的速查卡。
 只输出一个合法 JSON 对象，不要输出 Markdown 代码块或额外解释。JSON 结构如下：
-{"subject":"自动归类的学科名称","knowledge_points":[{"title":"考点标题","summary":"考点简明解释","chunk_seq":1,"source_locator":"原文定位（如 第 3 页 / L10-L20 / 章节标题）","rubric":[{"criterion":"评分要点","weight":1.0,"must_hit":true}]}],"quickref_cards":[{"title":"速查卡标题","kp_title":"对应考点标题","summary":"一眼能懂的要点","pitfalls":"易错点","comparisons":"易混对比","locator":"原文定位"}]}
+{"subject":"自动归类的学科名称","intro":{"overview":"这份资料要解决的具体问题及几个主题之间的联系","start_title":"从下方考点标题中原样选一个适合入门的起点","reason":"从这个起点入手的理由"},"knowledge_points":[{"title":"考点标题","summary":"考点简明解释","chunk_seq":1,"source_locator":"原文定位（如 第 3 页 / L10-L20 / 章节标题）","rubric":[{"criterion":"评分要点","weight":1.0,"must_hit":true}]}],"quickref_cards":[{"title":"速查卡标题","kp_title":"对应考点标题","summary":"一眼能懂的要点","pitfalls":"易错点","comparisons":"易混对比","locator":"原文定位"}]}
 要求：
 1. 考点聚焦真正值得理解和考查的核心概念、原理机制、关键对比或里程碑事件；不要把目录页、页码、章节编号或零碎边角信息拆成考点。
 2. 每个考点必须给出 ` + fmt.Sprintf("%d–%d", opts.MinRubricPerPoint, opts.MaxRubricPerPoint) + ` 条 rubric，至少 1 条 must_hit=true，weight 为数字。每条 rubric 只对应 1 个清晰、单一、语义可验证的理解要点，不要把三四个孤立事实硬塞进一条必答项；且必须 100% 来自原文切片中明确出现的内容，严禁编造或脑补原文未提及的年份、人名、事件或细节。绝不把「标注页码/出处」写进 rubric。
 3. 考点数量不超过 ` + fmt.Sprintf("%d", opts.MaxPoints) + ` 个；chunk_seq 必须来自资料中的 [seq=...] 标头，source_locator 尽量引用原文定位。
 4. 速查卡要精简易懂，每张卡通过 kp_title 关联一个考点标题。
-5. 若资料为图片，请结合图片内容抽取。`
+5. 若资料为图片，请结合图片内容抽取。
+6. intro 用学生听得懂的话，overview 只用一两句话说明任务、材料或例子和方法之间的关系，限 90 字。reason 用一句话说明这个起点对理解后续内容有什么帮助，限 45 字。不要编造页码、时长、实验结果或透露练习答案。依据不足时留空。`
 	if spec := strings.TrimSpace(opts.AgentSpec); spec != "" {
 		prompt += "\n\n额外行为规范：\n" + spec
 	}
@@ -384,6 +364,9 @@ func buildUserPrompt(in *ingest.Result, chunkText string, opts ExtractOptions) s
 	fmt.Fprintf(&b, "学科提示：%s\n", hint)
 	if in.Image != nil {
 		b.WriteString("资料包含图片素材，请结合图片内容抽取考点。\n")
+	}
+	if in.Source.SourceType == ingest.TypePDF {
+		b.WriteString("先通读所有可见页面，按章节挑选知识点。合并同一主题的连续讲解，兼顾后半部分的新主题，chunk_seq 取对应的关键页。\n")
 	}
 	if chunkText != "" {
 		b.WriteString("\n原文切片（按 seq 编号）：\n")

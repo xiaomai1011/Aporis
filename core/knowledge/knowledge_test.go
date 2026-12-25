@@ -557,34 +557,30 @@ func TestQuickRefGroundingAutoShortImageAndLong(t *testing.T) {
 	}}
 	grounder := newKnowledgeStubGrounder(searcher)
 
-	// 短提纲 (<600 rune) 在 auto 下触发联网
+	// 默认普通导入：短提纲在 auto/默认模式下不自动外搜。
 	short, err := ingest.IngestBytes("short.md", []byte("# 提纲\n\nTCP 三次握手建立连接。\n"), ingest.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	mock := &llm.MockProvider{Caps: llm.Capabilities{JSONMode: true}, Replies: []llm.MockReply{{Content: quickRefGroundingReply}}}
-	res, err := NewExtractor(mock).Extract(context.Background(), short, ExtractOptions{
-		Grounder: grounder, WebGroundingMode: "auto",
-	})
-	if err != nil {
-		t.Fatalf("Extract short: %v", err)
-	}
-	if searcher.calls != 1 {
-		t.Fatalf("短提纲应触发 1 次联网，实际 %d", searcher.calls)
-	}
-	if len(res.QuickRefCards) != 1 {
-		t.Fatalf("cards = %d", len(res.QuickRefCards))
-	}
-	cits := res.QuickRefCards[0].Citations
-	if len(cits) != 2 {
-		t.Fatalf("应保留本地引用并追加网页引用: %+v", cits)
-	}
-	if cits[0].URL != "" || cits[0].SourceID != short.Source.ID {
-		t.Fatalf("本地引用异常: %+v", cits[0])
-	}
-	web := cits[1]
-	if web.URL != "https://example.com/tcp" || web.SourceID != "" || web.Locator != "联网参考" || web.Label != "TCP 握手参考" {
-		t.Fatalf("网页引用异常: %+v", web)
+	for _, mode := range []string{"", "auto"} {
+		searcher.calls = 0
+		mock := &llm.MockProvider{Caps: llm.Capabilities{JSONMode: true}, Replies: []llm.MockReply{{Content: quickRefGroundingReply}}}
+		res, err := NewExtractor(mock).Extract(context.Background(), short, ExtractOptions{
+			Grounder: grounder, WebGroundingMode: mode,
+		})
+		if err != nil {
+			t.Fatalf("Extract short mode=%q: %v", mode, err)
+		}
+		if searcher.calls != 0 {
+			t.Fatalf("短提纲 mode=%q 不应自动联网，实际调用 %d 次", mode, searcher.calls)
+		}
+		if len(res.QuickRefCards) != 1 || len(res.QuickRefCards[0].Citations) != 1 {
+			t.Fatalf("短提纲 mode=%q 应只保留本地引用: %+v", mode, res.QuickRefCards)
+		}
+		cits := res.QuickRefCards[0].Citations
+		if cits[0].URL != "" || cits[0].SourceID != short.Source.ID {
+			t.Fatalf("本地引用异常: %+v", cits[0])
+		}
 	}
 
 	// off 模式不联网
@@ -600,7 +596,7 @@ func TestQuickRefGroundingAutoShortImageAndLong(t *testing.T) {
 		t.Fatalf("off 模式不应联网: calls=%d cits=%+v", searcher.calls, resOff.QuickRefCards[0].Citations)
 	}
 
-	// 图片素材在 auto 下触发联网
+	// 图片素材在默认/auto 下也不自动外搜
 	pngData := makeTestPNG(t)
 	imgRes, err := ingest.IngestBytes("shot.png", pngData, ingest.Options{})
 	if err != nil {
@@ -614,8 +610,8 @@ func TestQuickRefGroundingAutoShortImageAndLong(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Extract image: %v", err)
 	}
-	if searcher.calls != 1 || len(resImg.QuickRefCards[0].Citations) != 2 {
-		t.Fatalf("图片素材应触发联网: calls=%d cits=%+v", searcher.calls, resImg.QuickRefCards[0].Citations)
+	if searcher.calls != 0 || len(resImg.QuickRefCards[0].Citations) != 1 {
+		t.Fatalf("图片素材默认不应联网: calls=%d cits=%+v", searcher.calls, resImg.QuickRefCards[0].Citations)
 	}
 
 	// 长文 (>=600 rune) 在 auto 下不联网
@@ -664,7 +660,7 @@ func TestQuickRefGroundingExtractAndSavePreservesURL(t *testing.T) {
 	defer store.Close()
 
 	res, err := NewExtractor(mock).ExtractAndSave(context.Background(), store, short, ExtractOptions{
-		Grounder: grounder, WebGroundingMode: "auto",
+		Grounder: grounder, WebGroundingMode: "always",
 	})
 	if err != nil {
 		t.Fatalf("ExtractAndSave: %v", err)
@@ -700,5 +696,41 @@ func TestQuickRefGroundingExtractAndSavePreservesURL(t *testing.T) {
 	}
 	if !foundURL {
 		t.Fatalf("落库后网页引用 URL 丢失: %+v", stored.Citations)
+	}
+}
+
+func TestFailedModelImportLeavesNoEmptyCourse(t *testing.T) {
+	in, err := ingest.IngestBytes("course.md", []byte("# 讲义\n\n按距离排序。"), ingest.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := openTargetTestStore(t)
+	model := &llm.MockProvider{Replies: []llm.MockReply{{Content: "{"}}}
+	if _, err := NewExtractor(model).ExtractAndSave(context.Background(), st, in, ExtractOptions{}); err == nil {
+		t.Fatal("invalid response accepted")
+	}
+	if sources, err := st.ListSources(""); err != nil || len(sources) != 0 {
+		t.Fatal(sources, err)
+	}
+}
+
+func TestPDFExtractionIncludesLaterTopicsWithinDefaultBudget(t *testing.T) {
+	in := &ingest.Result{
+		Source: memory.Source{Title: "课程", SourceType: ingest.TypePDF},
+		Chunks: []memory.Chunk{
+			{Seq: 1, PageNo: 1, Content: strings.Repeat("样本", 3000)},
+			{Seq: 2, PageNo: 49, Content: "末章的全新概念"},
+		},
+	}
+	for _, limit := range []int{0, 1000} {
+		model := &llm.MockProvider{Replies: []llm.MockReply{{Content: `{"knowledge_points":[{"title":"样本","chunk_seq":1}]}`}}}
+		_, err := NewExtractor(model).ExtractAndSave(context.Background(), openTargetTestStore(t), in, ExtractOptions{MaxPromptBytes: limit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := model.Calls()[0].Messages[1].Content
+		if strings.Contains(text, "末章的全新概念") != (limit == 0) {
+			t.Fatalf("unexpected coverage under limit %d", limit)
+		}
 	}
 }

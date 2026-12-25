@@ -1249,8 +1249,24 @@ func TestSourceSessionsIsolationAndRestartRecovery(t *testing.T) {
 		t.Fatalf("重启后 SQLite events 还原不完整: question=%v verdict=%v answer=%v messages=%+v",
 			foundQuestion, foundVerdict, foundAnswer, st2.Messages)
 	}
-	if len(st2.ActiveCheckItems) == 0 {
-		t.Fatal("重启恢复后应同步恢复 ActiveCheckItems")
+	if len(st2.ActiveCheckItems) != 0 || st2.PendingRetry {
+		t.Fatalf("已结束传统题重启恢复后不应残留评分键: items=%d pending=%v", len(st2.ActiveCheckItems), st2.PendingRetry)
+	}
+
+	st2.SelectKP(tcpKP.ID)
+	st2.AskQuestionAsync()
+	settle(st2)
+	if err := st2.Close(); err != nil {
+		t.Fatalf("Close(st2): %v", err)
+	}
+	st3, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatalf("NewAppState(restart 2): %v", err)
+	}
+	defer st3.Close()
+	st3.SelectSource(sourceA)
+	if len(st3.ActiveCheckItems) == 0 {
+		t.Fatal("未完成传统题重启恢复后应恢复 ActiveCheckItems")
 	}
 }
 
@@ -1420,6 +1436,38 @@ func TestFreeAskWithoutExcerptAndOffTopicExcludedFromHistory(t *testing.T) {
 	for _, turn := range st.buildContextHistory() {
 		if strings.Contains(turn.Content, "周末请假条") || strings.Contains(turn.Content, "与当前资料无关") {
 			t.Fatalf("偏题对话不应进入下一轮上下文历史: %+v", turn)
+		}
+	}
+}
+
+func TestStartupWithUTF8BOMConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := configFilePath(dir)
+	data := []byte("\ufeff{\r\n  \"provider_mode\":\"mock\", \"dark_mode\":false, \"model\":\"示例\ufeff模型\"\r\n}\r\n")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if st.Cfg.DarkMode || st.Cfg.Model != "示例\ufeff模型" || st.Cfg.WebSearchProvider != "auto" {
+		t.Fatal("启动时未保留原有设置或旧配置默认值")
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("加载配置不应改写原文件: %v", err)
+	}
+}
+
+func TestLoadAppConfigRejectsMalformedBOMConfig(t *testing.T) {
+	dir := t.TempDir()
+	for _, data := range []string{"\ufeff", "\ufeff{", "\ufeff\ufeff{}", "\ufeff{\"dark_mode\":\"false\"}"} {
+		if err := os.WriteFile(configFilePath(dir), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadAppConfig(dir); err == nil {
+			t.Errorf("accepted invalid config %q", data)
 		}
 	}
 }
@@ -1861,7 +1909,7 @@ func TestImportWarningsSurfacedInMessageAndBanner(t *testing.T) {
 		t.Fatalf("导入完成不应报错: %s", st.ErrorBanner)
 	}
 	msg := lastMessage(st)
-	if msg.Title != "资料已导入" || !strings.Contains(msg.Body, "已导入《告警资料》") {
+	if msg.Title != "资料已导入" || !strings.Contains(msg.Body, "《告警资料》") {
 		t.Fatalf("导入消息不符: %+v", msg)
 	}
 	for _, want := range []string{"⚠️ 解析提示：", "- 警告一", "- 警告二", "- 警告三"} {
@@ -2079,5 +2127,35 @@ func main() {
 	}
 	if !strings.Contains(out.ContextText, "https://custom.example.test/demo") {
 		t.Fatalf("上下文文本未包含外部插件自定义 URL: %s", out.ContextText)
+	}
+}
+
+func TestHeadlessStateDefaultsOfflineAndPersistsAcrossRestart(t *testing.T) {
+	st, dir := newHeadlessState(t)
+	if st.Cfg.WebSearchEnabled || st.Cfg.WebSearchProvider != "off" || st.EnableWebSearch {
+		t.Fatalf("无头测试默认应关闭联网查证: enabled=%v provider=%q state=%v",
+			st.Cfg.WebSearchEnabled, st.Cfg.WebSearchProvider, st.EnableWebSearch)
+	}
+	if st.shouldSearch("请联网核实最新版本") {
+		t.Fatal("离线无头状态下不应触发搜索")
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := LoadAppConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadAppConfig: %v", err)
+	}
+	if loaded.WebSearchEnabled || loaded.WebSearchProvider != "off" {
+		t.Fatalf("重启后联网配置应保持关闭: enabled=%v provider=%q", loaded.WebSearchEnabled, loaded.WebSearchProvider)
+	}
+	reopened, err := NewAppState(StateOptions{ConfigDir: dir, Secrets: newMemorySecretStore()})
+	if err != nil {
+		t.Fatalf("NewAppState reopen: %v", err)
+	}
+	defer reopened.Close()
+	if reopened.EnableWebSearch || reopened.shouldSearch("请帮我核实一下这个结论") {
+		t.Fatal("重启后仍应保持离线零外搜")
 	}
 }

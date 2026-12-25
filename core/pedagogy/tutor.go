@@ -31,6 +31,8 @@ const freeAskSystemPrompt = "你是一名专业、耐心、亲切的一对一学
 
 const offTopicPrefix = "[偏题提示]"
 
+const noSearchNote = "\n\n本次没有联网搜索，无法核实最新信息。"
+
 // stripOffTopicPrefix 剥离模型按约定输出的 [偏题提示] 前缀（兼容冒号/空格变体）。
 func stripOffTopicPrefix(reply string) (string, bool) {
 	trimmed := strings.TrimSpace(reply)
@@ -71,6 +73,9 @@ func NewTutor(cfg TutorConfig) (*Tutor, error) {
 	}
 	if cfg.PassThreshold <= 0 {
 		cfg.PassThreshold = 0.80
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
 	}
 	return &Tutor{cfg: cfg, assembler: cfg.Assembler, guard: cfg.Guard}, nil
 }
@@ -1375,13 +1380,16 @@ func (t *Tutor) FreeAsk(ctx context.Context, req FreeAskRequest) (FreeAskResult,
 		}
 	}
 
-	groundingEnabled := req.EnableWebSearch && t.cfg.Grounder != nil
+	groundingEnabled := req.EnableWebSearch && strings.TrimSpace(req.SearchQuery) != "" && t.cfg.Grounder != nil
 	var gOut grounding.Outcome
 	if groundingEnabled {
-		gOut = t.cfg.Grounder.Ground(ctx, query)
+		gOut = t.cfg.Grounder.Ground(ctx, req.SearchQuery)
 	}
 
 	sysPrompt := freeAskSystemPrompt
+	if req.SearchUnavailable {
+		sysPrompt += "\n本轮仅使用本地材料，无法联网核实。请说明时效局限，避免猜测最新事实。"
+	}
 	if s := strings.TrimSpace(t.cfg.StyleDirectives); s != "" {
 		sysPrompt += "\n\n" + s
 	}
@@ -1434,6 +1442,13 @@ func (t *Tutor) FreeAsk(ctx context.Context, req FreeAskRequest) (FreeAskResult,
 	}
 	reply, offTopic := stripOffTopicPrefix(reply)
 
+	if req.SearchUnavailable {
+		reply += noSearchNote
+	}
+	// Some providers can still deliver a final response after cancellation.
+	if ctx != nil && ctx.Err() != nil {
+		return FreeAskResult{}, ctx.Err()
+	}
 	if err := t.appendEvent(req.SessionID, "", "free_ask", map[string]any{
 		"source_id": req.SourceID, "excerpt": req.Excerpt, "question": req.Question,
 		"reply": reply, "citations": gOut.Citations, "off_topic": offTopic, "action": guardrail.ActionPass,
@@ -1559,12 +1574,21 @@ func (t *Tutor) ManualSetStatus(ctx context.Context, kpID string, status memory.
 		}
 		sids := map[string]bool{}
 		for _, w := range active {
+			if err := t.cfg.Store.SetWeaknessPersonalArchived(w.ID, true); err != nil {
+				return err
+			}
 			if strings.TrimSpace(w.SessionID) != "" {
 				sids[w.SessionID] = true
 			}
 		}
-		if _, err := t.cfg.Store.ResolveActiveWeaknessesByKP(kpID, ""); err != nil {
+		targets, err := t.cfg.Store.ListLearningTargets(memory.TargetFilter{KPID: kpID})
+		if err != nil {
 			return err
+		}
+		for _, target := range targets {
+			if err := t.cfg.Store.SetPersonalTargetTag(target.ID, memory.PersonalTagManualKnown, reason); err != nil {
+				return err
+			}
 		}
 		for sid := range sids {
 			if _, err := t.syncSessionDoc(sid); err != nil {

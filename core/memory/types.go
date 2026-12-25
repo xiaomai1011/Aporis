@@ -98,6 +98,13 @@ type Weakness struct {
 	Status                                                WeaknessStatus
 	CreatedAt, UpdatedAt                                  time.Time
 	ResolvedAt                                            *time.Time
+	TargetID                                              string `json:"target_id,omitempty"`
+	TargetSemanticVersion                                 int    `json:"target_semantic_version"`
+	HypothesisID                                          string `json:"hypothesis_id,omitempty"`
+	SourceAttemptID                                       string `json:"source_attempt_id,omitempty"`
+	NextVerifyGoal                                        string `json:"next_verify_goal,omitempty"`
+	RetestBindingToken                                    string `json:"retest_binding_token,omitempty"`
+	PersonalArchived                                      bool   `json:"personal_archived"`
 }
 
 // Citation 表示速查卡引用的来源。
@@ -130,6 +137,10 @@ type KPFilter struct {
 type WeaknessFilter struct {
 	Subject, SessionID, KPID string
 	Status                   WeaknessStatus
+	TargetID                 string `json:"target_id,omitempty"`
+	SourceAttemptID          string `json:"source_attempt_id,omitempty"`
+	HypothesisID             string `json:"hypothesis_id,omitempty"`
+	RetestBindingToken       string `json:"retest_binding_token,omitempty"`
 }
 
 func newID() string {

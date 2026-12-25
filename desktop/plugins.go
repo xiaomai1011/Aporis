@@ -23,6 +23,9 @@ func (s *AppState) viewPlugins(c *ui.Context) {
 	ui.Scroll(c).Fill().Padding(20).Children(func() {
 		ui.Column(c).FillWidth().MaxWidth(1040).Gap(16).Children(func() {
 			s.pluginsFilterBar(c, t)
+			if pluginsViewFilter == "all" {
+				s.experimentCard(c, t)
+			}
 			if pluginsViewFilter == "capability" {
 				s.pluginsCapabilitySection(c, t)
 				return
@@ -503,4 +506,63 @@ func pluginsOnOff(on bool) string {
 		return "开"
 	}
 	return "关"
+}
+
+func (s *AppState) experimentCard(c *ui.Context, t *ui.Theme) {
+	accent := learningAccent(t, s.Cfg.DarkMode)
+	disabled := s.Busy || !s.studying() || s.FreeAskQuestion != "" || s.deskBlocked()
+	status := "仅填入草稿"
+	statusColor := t.TextMuted
+	note := "点选后仅写入学习输入框，可先编辑再决定是否发送；也可在学习输入框的「+」菜单中快速填入。"
+	noteColor := t.TextMuted
+	codeTip := "将几行受限 Starlark 样例带回学习输入框编辑，先不发送"
+	if !s.studying() {
+		status = "未打开资料"
+		statusColor = accent
+		note = "请先打开一份学习资料，再将实验样例带回学习输入框。"
+		noteColor = accent
+		codeTip = "请先打开学习资料后再填入样例"
+	} else if s.FreeAskQuestion != "" {
+		status = "输入框已有草稿"
+		statusColor = accent
+		note = "学习输入框已有草稿，请先发送或清空后再填入样例。"
+		noteColor = accent
+		codeTip = "输入框已有草稿，请先发送或清空"
+	} else if s.Busy {
+		status = "回复中"
+		note = "当前正在处理中，请稍候再填入实验样例。"
+		codeTip = "当前正在处理中，请稍后再试"
+	}
+	ui.Column(c).Key("experiment-card").FillWidth().Padding(13, 18).Gap(7).Radius(12).Background(t.Accent.Alpha(0.09)).Children(func() {
+		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "本地实验").FontSize(12).Bold().TextColor(accent)
+			ui.Text(c, "178 条 Wine 样本  ·  Starlark 无需安装 Python，不支持导入包").FontSize(12).Grow(1).SingleLine().TextColor(t.TextMuted)
+			ui.Text(c, status).FontSize(12).SingleLine().TextColor(statusColor)
+		})
+		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "试试一组数据，或运行几行代码").FontSize(16).Bold().Grow(1).MaxLines(2)
+			if ui.PrimaryButton(c, "Wine 分类对比").Disabled(disabled).Clicked() {
+				s.draftExperiment(false)
+			}
+			if s.textButton(c, t, "试几行代码", codeTip, false).Disabled(disabled).Clicked() {
+				s.draftExperiment(true)
+			}
+		})
+		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, note).FontSize(12).Grow(1).MaxLines(2).TextColor(noteColor)
+		})
+	})
+}
+
+func (s *AppState) draftExperiment(code bool) {
+	if s.Busy || !s.studying() || s.FreeAskQuestion != "" || s.deskBlocked() {
+		return
+	}
+	s.FreeAskQuestion = "运行 Wine 数据集的 KNN 标准化对比实验，k=4，随机种子 42。解释为什么要只用训练集拟合标准化参数。"
+	if code {
+		s.FreeAskQuestion = "运行这段代码\n```starlark\npoint = [3, 4]\nprint(sqrt(sum([x*x for x in point])))\n```"
+	}
+	s.switchTab(TabWorkbench)
+	s.focusChatDraft = true
+	wbComposerMode = "freeask"
 }

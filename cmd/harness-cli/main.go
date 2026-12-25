@@ -42,6 +42,8 @@ func runWithAgentSpec(args []string, stdout, stderr io.Writer, agentSpecPath str
 		return runDemo(args[1:], stdout, stderr)
 	case "eval":
 		return runEval(args[1:], stdout, stderr)
+	case "tutor-eval":
+		return runTutorEval(args[1:], stdout, stderr)
 	case "--help", "-h", "help":
 		printUsage(stdout)
 		return 0
@@ -53,8 +55,8 @@ func runWithAgentSpec(args []string, stdout, stderr io.Writer, agentSpecPath str
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintf(w, "用法：\n  %s --version\n  %s doctor\n  %s demo [--mock] [--layer2] [--notes-dir <dir>]\n  %s eval [--mock[=true|false]] [--dataset <path>] [--out <report.md>] [--json-out <report.json>]\n    [--provider openai|ollama] [--base-url <url>] [--model <name>] [--api-key <key>] [--timeout <duration>]\n",
-		engine.AppName, engine.AppName, engine.AppName, engine.AppName)
+	fmt.Fprintf(w, "用法：\n  %s --version\n  %s doctor\n  %s demo [--mock] [--layer2] [--notes-dir <dir>]\n  %s eval [--mock[=true|false]] [--dataset <path>] [--out <report.md>] [--json-out <report.json>]\n    [--provider openai|ollama] [--base-url <url>] [--model <name>] [--api-key <key>] [--timeout <duration>]\n  %s tutor-eval [--mock[=true|false]] [--provider openai|ollama] [--base-url <url>] [--model <name>]\n    [--api-key <key>] [--timeout <duration>] [--out <report.md>] [--json-out <report.json>]\n",
+		engine.AppName, engine.AppName, engine.AppName, engine.AppName, engine.AppName)
 }
 
 func runDoctor(out io.Writer, agentSpecPath string) error {

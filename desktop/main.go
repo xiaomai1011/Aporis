@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/xiaomai1011/Aporis/core/engine"
+	"github.com/xiaomai1011/Aporis/core/experiment"
 	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
@@ -50,6 +51,9 @@ type navItem struct {
 }
 
 func main() {
+	if experiment.Worker() {
+		return
+	}
 	// 单实例锁：锁按应用名区分，所以必须先设名字再申请锁。
 	// 抢不到锁说明已有实例在运行（命令行已转交给它），本进程直接退出。
 	mygo.App.SetName(engine.BrandName)
@@ -77,6 +81,9 @@ func main() {
 		})
 		// 回填窗口引用（供文件对话框与后台任务的界面刷新使用），并绑定关闭事件释放资源。
 		st.window = win
+		if err := win.SetIcon(brandPNG); err != nil {
+			log.Printf("加载窗口图标失败：%v", err)
+		}
 		win.OnClose(func(_ *mygo.CloseEvent) { _ = st.Close() })
 
 		// 再次启动时不新开实例，而是把已有窗口唤到前台。
@@ -85,12 +92,6 @@ func main() {
 			win.Show()
 			win.Focus()
 		})
-
-		// 启动时若上次选中的资料就是 PDF，立即建好内嵌预览，
-		// 让用户打开软件的第一帧就能直接看到原课件。
-		if st.PDFFileAvailable && st.PDFViewMode != "text" {
-			st.SetPDFViewMode("pdf")
-		}
 	})
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
@@ -131,14 +132,13 @@ func (s *AppState) sidebarNavItems() []navItem {
 		}
 	}
 	return []navItem{
-		{tab: TabWorkbench, label: "学习工作台", short: "学"},
-		{tab: TabWeakness, label: "盲区中心", short: "盲", count: activeWeaknesses, warn: true},
-		{tab: TabQuickRef, label: "知识点速查", short: "查", count: len(s.QuickRefCards)},
-		{tab: TabPlugins, label: "插件与自定义", short: "插"},
+		{tab: TabWorkbench, label: "继续学习", short: "学"},
+		{tab: tabLibrary, label: "知识库", short: "知"},
+		{tab: tabReview, label: "复习", short: "习", count: activeWeaknesses, warn: true},
 	}
 }
 
-// viewSidebarRail 渲染收起态的 48 DIP 窄图标栏：展开、导入、四个单字页签、主题与设置。
+// viewSidebarRail 渲染收起态的 48 DIP 窄图标栏：展开、导入、三个单字页签、主题与设置。
 func (s *AppState) viewSidebarRail(c *ui.Context, t *ui.Theme) {
 	ui.Column(c).Width(sidebarRailWidth).Shrink(0).FillHeight().Padding(8, 0).Gap(4).
 		AlignItems(ui.Center).Background(t.Surface).Children(func() {
@@ -176,28 +176,32 @@ func (s *AppState) viewSidebarRail(c *ui.Context, t *ui.Theme) {
 func (s *AppState) viewSidebar(c *ui.Context, t *ui.Theme) {
 	ui.Column(c).Width(sidebarWidth).Shrink(0).FillHeight().
 		Background(t.Surface).Children(func() {
-		// 1. 顶栏
-		ui.Row(c).FillWidth().Height(44).Padding(0, 10).Gap(8).Shrink(0).
+		// 1. 品牌顶栏
+		ui.Row(c).FillWidth().Height(54).Padding(0, 12).Gap(9).Shrink(0).
 			AlignItems(ui.Center).Children(func() {
-			ui.Box(c).Size(7, 7).Radius(3.5).Background(t.Accent).Shrink(0)
-			ui.Text(c, engine.BrandName).Bold().FontSize(15).Grow(1).SingleLine()
-			if s.ghostButton(c, t, "+", "导入资料", 26, false).Disabled(s.Busy).Clicked() {
-				s.OpenImportFileDialog()
-			}
-			if s.ghostButton(c, t, "«", "收起侧栏", 26, false).Clicked() {
-				sidebarCollapsed = true
-			}
+			brandMark(c, 26)
+			ui.Text(c, engine.BrandName).Bold().FontSize(15).TextColor(t.Text).Grow(1).SingleLine()
+			ui.Row(c).Gap(2).Shrink(0).AlignItems(ui.Center).Children(func() {
+				if s.ghostButton(c, t, "+", "导入资料", 26, false).Disabled(s.Busy).Clicked() {
+					s.OpenImportFileDialog()
+				}
+				if s.ghostButton(c, t, "«", "收起侧栏", 26, false).Clicked() {
+					sidebarCollapsed = true
+				}
+			})
 		})
 
-		// 2. 顶部四项轻量无框导航
-		ui.Column(c).FillWidth().Padding(6, 8).Gap(1).Shrink(0).Children(func() {
+		// 2. 顶部主导航
+		ui.Column(c).FillWidth().Padding(6, 10).Gap(3).Shrink(0).Children(func() {
 			for _, it := range s.sidebarNavItems() {
 				s.sidebarNavRow(c, t, it)
 			}
 		})
 
-		// 3. 1px 细横线
-		ui.Box(c).FillWidth().Height(1).Background(t.Border).Shrink(0)
+		// 3. 缩进细分隔线
+		ui.Column(c).FillWidth().Padding(4, 12).Shrink(0).Children(func() {
+			ui.Box(c).FillWidth().Height(1).Background(t.Border)
+		})
 
 		// 4. 资料与考点树
 		s.sidebarMaterialTree(c, t)
@@ -207,29 +211,53 @@ func (s *AppState) viewSidebar(c *ui.Context, t *ui.Theme) {
 	})
 }
 
-// sidebarNavRow 渲染一条无框导航项：悬停浅底、选中按下底 + 粗体。
+// sidebarNavRow 渲染一条轻量导航项：左侧强调竖条 + 柔和选中底 + 计数胶囊。
 func (s *AppState) sidebarNavRow(c *ui.Context, t *ui.Theme, it navItem) {
 	active := s.ActiveTab == it.tab
-	row := ui.Row(c).Key("nav:"+it.tab).FillWidth().Height(32).Padding(0, 8).Gap(8).
-		AlignItems(ui.Center).Radius(7).Cursor(ui.CursorPointer).
+	row := ui.Row(c).Key("nav:"+it.tab).FillWidth().Height(34).Padding(0, 10).Gap(8).
+		AlignItems(ui.Center).Radius(8).Cursor(ui.CursorPointer).
 		OnClick(func() { s.switchTab(it.tab) })
+	hovered := row.Hovered()
 	switch {
 	case active:
-		row.Background(t.SurfacePressed)
-	case row.Hovered():
+		row.Background(t.Accent.Alpha(0.12))
+	case hovered:
 		row.Background(t.SurfaceHover)
 	}
 	row.Children(func() {
-		label := ui.Text(c, it.label).FontSize(13).Grow(1).SingleLine()
+		indicator := ui.Box(c).Size(3, 16).Radius(1.5).Shrink(0)
 		if active {
-			label.Bold()
+			indicator.Background(t.Accent)
+		}
+		label := ui.Text(c, it.label).FontSize(13).Grow(1).SingleLine()
+		switch {
+		case active:
+			label.Bold().TextColor(t.Text)
+		case hovered:
+			label.TextColor(t.Text)
+		default:
+			label.TextColor(t.TextMuted)
 		}
 		if it.count > 0 {
-			color := t.TextMuted
-			if it.warn {
-				color = t.Warning
+			badgeBg := t.SurfaceHover
+			badgeText := t.TextMuted
+			switch {
+			case it.warn:
+				badgeBg = t.Warning.Alpha(0.14)
+				badgeText = t.Warning
+			case active:
+				badgeBg = t.Accent.Alpha(0.16)
+				badgeText = t.Text
+			case hovered:
+				badgeBg = t.SurfacePressed
 			}
-			ui.Text(c, strconv.Itoa(it.count)).FontSize(11).TextColor(color).SingleLine()
+			ui.Row(c).Padding(2, 7).Radius(9).Background(badgeBg).Shrink(0).
+				AlignItems(ui.Center).Children(func() {
+				badge := ui.Text(c, strconv.Itoa(it.count)).FontSize(11).TextColor(badgeText).SingleLine()
+				if active || it.warn {
+					badge.Bold()
+				}
+			})
 		}
 	})
 }
@@ -241,7 +269,7 @@ func (s *AppState) sidebarMaterialTree(c *ui.Context, t *ui.Theme) {
 	ui.Scroll(c).Grow(1).FillWidth().Padding(10, 8).Gap(2).Children(func() {
 		// 区块头
 		ui.Row(c).FillWidth().Height(24).Gap(2).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "学习资料").FontSize(11).Bold().TextColor(t.TextMuted).Grow(1).SingleLine()
+			ui.Text(c, "我的课程").FontSize(12).Bold().TextColor(t.TextMuted).Grow(1).SingleLine()
 			if s.textButton(c, t, "截图", "从剪贴板导入截图", false).Disabled(s.Busy).Clicked() {
 				s.PasteClipboardImageAsync()
 			}
@@ -258,9 +286,7 @@ func (s *AppState) sidebarMaterialTree(c *ui.Context, t *ui.Theme) {
 				FontSize(12).TextColor(t.TextMuted).Padding(8, 6)
 		}
 
-		for _, src := range s.Sources {
-			s.sidebarSourceRow(c, t, src)
-		}
+		s.courseTree(c, t)
 		if s.ShowAddKP {
 			s.sidebarAddKPForm(c, t)
 		}
@@ -277,7 +303,7 @@ func (s *AppState) sidebarSourceRow(c *ui.Context, t *ui.Theme, src memory.Sourc
 		OnClick(func() {
 			confirmDeleteSourceID = ""
 			confirmDeleteKPID = ""
-			s.SelectSource(src.ID)
+			s.openSidebarSource(src.ID)
 			s.ActiveTab = TabWorkbench
 		})
 	switch {
@@ -298,14 +324,19 @@ func (s *AppState) sidebarSourceRow(c *ui.Context, t *ui.Theme, src memory.Sourc
 			} else {
 				confirmDeleteSourceID = ""
 				confirmDeleteKPID = ""
-				s.SelectSource(src.ID)
+				s.openSidebarSource(src.ID)
 				s.ActiveTab = TabWorkbench
 				collapsedSources[src.ID] = false
 			}
 		}
 		ui.Text(c, aporisSourceTypeLabel(src.SourceType)).FontSize(10).
 			TextColor(t.TextMuted).Shrink(0).SingleLine()
-		title := ui.Text(c, src.Title).FontSize(13).Grow(1).SingleLine()
+		label := src.Title
+		// Keep the distinguishing volume number visible beside the row actions.
+		if inferCourseName(src) != "" {
+			label = courseLeadingSeries.ReplaceAllString(label, "")
+		}
+		title := ui.Text(c, label).Tooltip(src.Title).FontSize(13).Grow(1).SingleLine()
 		if selected {
 			title.Bold()
 			if s.textButton(c, t, "+新", "为当前资料开启新对话", false).Clicked() {
@@ -329,13 +360,128 @@ func (s *AppState) sidebarSourceRow(c *ui.Context, t *ui.Theme, src memory.Sourc
 	}
 	ui.Column(c).FillWidth().Padding(2, 0, 6, 10).Gap(1).Children(func() {
 		s.sidebarSessionStrip(c, t)
+		s.sidebarTargetList(c, t, src)
 		if len(s.KnowledgePoints) == 0 {
 			ui.Text(c, "这份资料还没有考点。").FontSize(11).TextColor(t.TextMuted).Padding(4, 8)
+		}
+		if src.SourceType == "pdf" && len(s.Targets) > 0 && s.Targets[0].KPID != "" {
+			if s.textButton(c, t, "管理考点", "展开或收起考点的启用、停用和删除操作", s.showPointTools).Clicked() {
+				s.showPointTools = !s.showPointTools
+			}
+			if !s.showPointTools {
+				return
+			}
 		}
 		for _, kp := range s.KnowledgePoints {
 			s.sidebarKPRow(c, t, kp)
 		}
 	})
+}
+
+// sidebarTargetList 在展开区顶部渲染「学习目标」小节：每条显示标题与来源小标，
+// 仍待展开的章节行尾给一个「展开」入口，点击目标行则切到工作台精读该目标。
+func (s *AppState) sidebarTargetList(c *ui.Context, t *ui.Theme, src memory.Source) {
+	targets := make([]memory.LearningTarget, 0, len(s.Targets))
+	for _, target := range s.Targets {
+		if target.SourceID != src.ID {
+			continue
+		}
+		targets = append(targets, target)
+	}
+	if len(targets) == 0 {
+		return
+	}
+
+	namedPDF := src.SourceType == "pdf" && targets[0].KPID != ""
+	frontChunks := s.pdfFrontMatterChunkIDs(src.ID)
+	hasFrontMatter := false
+	for _, target := range targets {
+		if s.isPDFFrontMatterTarget(src, target, frontChunks) {
+			hasFrontMatter = true
+			break
+		}
+	}
+	ui.Column(c).FillWidth().Gap(2).Padding(4, 4, 4, 4).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "学习目标").FontSize(11).Bold().TextColor(t.TextMuted).Grow(1).SingleLine()
+			if namedPDF || hasFrontMatter {
+				label := "全部页与原题"
+				if s.showPageTargets {
+					label = "只看知识点"
+				}
+				if s.textButton(c, t, label, "切换知识点与完整大纲", s.showPageTargets).Clicked() {
+					s.showPageTargets = !s.showPageTargets
+				}
+			}
+		})
+		for _, target := range targets {
+			if !s.showPageTargets && target.ID != s.SelectedTargetID {
+				if (namedPDF && target.KPID == "") || s.isPDFFrontMatterTarget(src, target, frontChunks) {
+					continue
+				}
+			}
+			s.sidebarTargetRow(c, t, src, target)
+		}
+	})
+}
+
+// sidebarTargetRow 渲染一条学习目标：标题 + 来源小标 + 可选的「展开」入口。
+func (s *AppState) sidebarTargetRow(c *ui.Context, t *ui.Theme, src memory.Source, target memory.LearningTarget) {
+	selected := target.ID == s.SelectedTargetID
+	item := ui.Row(c).Key("target:"+target.ID).FillWidth().Radius(6).Padding(4, 6).Gap(4).
+		Cursor(ui.CursorPointer).OnClick(func() {
+		confirmDeleteSourceID = ""
+		confirmDeleteKPID = ""
+		s.SelectTarget(target.ID)
+		s.ActiveTab = TabWorkbench
+	})
+	switch {
+	case selected:
+		item.Background(t.SurfacePressed)
+	case item.Hovered():
+		item.Background(t.SurfaceHover)
+	}
+	item.Children(func() {
+		title := strings.TrimSpace(target.Title)
+		if title == "" {
+			title = "未命名目标"
+		}
+		if src.SourceType == "pdf" && target.KPID != "" {
+			if kp, ok := findKP(s.KnowledgePoints, target.KPID); ok {
+				ui.Textf(c, "%02d", s.pdfPageForKP(kp)).FontSize(11).TextColor(t.TextMuted).Shrink(0).SingleLine()
+			}
+		}
+		text := ui.Text(c, title).FontSize(12).Grow(1).MaxLines(2)
+		if selected {
+			text.Bold()
+		}
+		if tag := sidebarTargetTag(target); tag != "" {
+			ui.Text(c, tag).FontSize(10).TextColor(t.TextMuted).Shrink(0).SingleLine()
+		}
+		if target.ExpansionState == memory.ExpansionCoarse {
+			chapter := target.Chapter
+			if s.textButton(c, t, "展开", "展开该章节下的学习目标", false).Clicked() {
+				s.ExpandChapterTargetsAsync(src.ID, chapter)
+			}
+		}
+	})
+}
+
+// sidebarTargetTag 把目标来源与展开状态翻译成一枚简短小标。
+func sidebarTargetTag(target memory.LearningTarget) string {
+	switch target.OriginTag {
+	case memory.OriginTagSourceQuestion:
+		return "原题"
+	case memory.OriginTagTeacherEmphasis:
+		return "重点"
+	}
+	switch target.ExpansionState {
+	case memory.ExpansionCoarse:
+		return "待展开"
+	case memory.ExpansionUnreliable:
+		return "有缺口"
+	}
+	return ""
 }
 
 // sidebarSessionStrip 渲染选中资料下的紧凑会话切换条：只有多于一个会话时才出现，
@@ -458,7 +604,7 @@ func (s *AppState) sidebarAddKPForm(c *ui.Context, t *ui.Theme) {
 // sidebarFooter 渲染底部极简底栏：掌握摘要 + 明暗切换 + 设置入口。
 func (s *AppState) sidebarFooter(c *ui.Context, t *ui.Theme) {
 	mastered, _, _, total := s.KPProgress()
-	summary := providerLabel(s.Cfg.ProviderMode)
+	summary := "Aporis"
 	if total > 0 {
 		summary = fmt.Sprintf("掌握 %d/%d", mastered, total)
 	}
@@ -471,6 +617,9 @@ func (s *AppState) sidebarFooter(c *ui.Context, t *ui.Theme) {
 		ui.Box(c).FillWidth().Height(1).Background(t.Border).Shrink(0)
 		ui.Row(c).FillWidth().Height(44).Padding(0, 10).Gap(2).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, summary).FontSize(11).TextColor(t.TextMuted).Grow(1).SingleLine()
+			if s.textButton(c, t, "扩展", "插件与自定义", s.ActiveTab == TabPlugins).Clicked() {
+				s.switchTab(TabPlugins)
+			}
 			if s.textButton(c, t, modeLabel, "切换明暗主题", false).Clicked() {
 				s.ToggleDarkMode()
 			}
@@ -547,6 +696,8 @@ func (s *AppState) switchTab(tab string) {
 	// 状态提示属于上一个板块的操作结果，切走后不再保留。
 	s.StatusBanner = ""
 	switch tab {
+	case tabLibrary, tabReview:
+		s.loadDesk()
 	case TabWeakness:
 		s.RefreshWeaknesses()
 	case TabQuickRef:
@@ -576,8 +727,12 @@ func (s *AppState) viewContent(c *ui.Context, t *ui.Theme) {
 			s.viewBanner(c, t, s.StatusBanner, t.Accent, func() { s.StatusBanner = "" })
 		}
 
-		ui.Box(c).Grow(1).FillWidth().Children(func() {
+		// A banner may disappear on the same frame as the next text event.
+		// Keep the active page and its focused editor mounted across the change.
+		ui.Box(c.Key("page-content")).Grow(1).FillWidth().Children(func() {
 			switch s.ActiveTab {
+			case tabLibrary, tabReview:
+				s.viewLearningDesk(c, t)
 			case TabWeakness:
 				s.viewWeakness(c)
 			case TabQuickRef:

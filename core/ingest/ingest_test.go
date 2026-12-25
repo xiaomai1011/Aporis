@@ -846,3 +846,15 @@ func TestIngestDOCX_EmptyCorruptMissingAndOversized(t *testing.T) {
 		t.Fatalf("oversized docx err = %v", err)
 	}
 }
+
+func TestPreferPDFRows(t *testing.T) {
+	const glyphs = "�践实法算习学督监有　�离距的点练训个每到点类分待出算"
+	if !preferPDFRows(glyphs, "有监督学习算法实践\n算出待分类点到每个训练点的距离") {
+		t.Fatal("should prefer intact text runs over broken glyphs")
+	}
+	for _, alt := range []string{"", "有监督学习", glyphs, "有监督学习算法实践\x01算出待分类点到每个训练点的距离"} {
+		if preferPDFRows(glyphs, alt) {
+			t.Fatalf("accepted degraded text %q", alt)
+		}
+	}
+}

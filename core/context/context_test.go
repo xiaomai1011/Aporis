@@ -379,6 +379,54 @@ func TestCustomChunkScorerAndEstimator(t *testing.T) {
 	}
 }
 
+func TestPreserveCurrentUserNeverTruncatesAtExtremeBudget(t *testing.T) {
+	userText := "先按甲方案计算，并保留乙方案；等等，后半句撤回，最终只采用丙方案，不要再回应此前被撤回的部分。"
+	in := AssembleInput{
+		AgentSpec:        strings.Repeat("系统规则。", 20),
+		SystemDirectives: strings.Repeat("教学指令。", 20),
+		Query:            "最终方案",
+		Chunks: []memory.Chunk{
+			{ID: "chunk-1", Seq: 1, Heading: "资料", Content: strings.Repeat("应当被预算挤出的原文。", 20)},
+		},
+		RelatedWeaknesses: []memory.Weakness{
+			{ID: "w1", Status: memory.WeaknessActive, Title: "优先项", Reason: "应被剩余预算裁掉"},
+		},
+		History: []Turn{
+			{Role: llm.RoleUser, Content: strings.Repeat("旧消息", 20)},
+			{Role: llm.RoleAssistant, Content: strings.Repeat("旧回复", 20)},
+		},
+		CurrentUserTurn:     Turn{Role: llm.RoleUser, Content: userText},
+		PreserveCurrentUser: true,
+		Budget:              Budget{MaxTotalTokens: 8, MaxTotalBytes: 24},
+	}
+
+	res, err := NewAssembler().Assemble(in)
+	if err != nil {
+		t.Fatalf("Assemble 失败: %v", err)
+	}
+	if len(res.Messages) == 0 {
+		t.Fatal("消息列表为空")
+	}
+	last := res.Messages[len(res.Messages)-1]
+	if last.Role != llm.RoleUser || last.TextContent() != userText {
+		t.Fatalf("学生原话被截断或丢失: got=%q want=%q", last.TextContent(), userText)
+	}
+	user := findSection(t, res, SectionCurrentUser)
+	if user.Included != 1 || user.Truncated {
+		t.Fatalf("CurrentUser 不应被截断: %+v", user)
+	}
+	if user.Tokens != (DefaultEstimator{}).Estimate(userText) || user.Bytes != len(userText) {
+		t.Fatalf("CurrentUser 统计不是完整原话: %+v", user)
+	}
+	if len(res.SelectedChunkIDs) != 0 || len(res.SelectedWeaknessIDs) != 0 {
+		t.Fatalf("紧预算下低优先级分区应让位给学生原话: chunks=%v weaknesses=%v",
+			res.SelectedChunkIDs, res.SelectedWeaknessIDs)
+	}
+	if findSection(t, res, SectionHistory).Included != 0 {
+		t.Fatal("紧预算下历史不应挤占当前学生原话")
+	}
+}
+
 type runeEstimator struct{}
 
 func (runeEstimator) Estimate(text string) int { return len([]rune(text)) }

@@ -60,19 +60,75 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);`); err != nil {
 		return fmt.Errorf("创建迁移表失败: %w", err)
 	}
-	var applied int
-	if err := s.db.QueryRow(`SELECT COUNT(1) FROM schema_migrations WHERE version = 1`).Scan(&applied); err != nil {
+
+	applied := map[int]bool{}
+	rows, err := s.db.Query(`SELECT version FROM schema_migrations ORDER BY version ASC`)
+	if err != nil {
 		return fmt.Errorf("检查迁移版本失败: %w", err)
 	}
-	if applied > 0 {
-		return nil
+	for rows.Next() {
+		var version int
+		if err := rows.Scan(&version); err != nil {
+			rows.Close()
+			return fmt.Errorf("读取迁移版本失败: %w", err)
+		}
+		applied[version] = true
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("读取迁移版本失败: %w", err)
+	}
+	rows.Close()
+
+	// 兼容只建过 v1 表、尚未写入迁移记录的老库。
+	if len(applied) == 0 {
+		var legacyV1 int
+		if err := s.db.QueryRow(`SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'sources'`).Scan(&legacyV1); err != nil {
+			return fmt.Errorf("检查旧库结构失败: %w", err)
+		}
+		if legacyV1 > 0 {
+			if _, err := s.db.Exec(`INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?)`, formatTime(nowUTC())); err != nil {
+				return fmt.Errorf("记录旧库 v1 版本失败: %w", err)
+			}
+			applied[1] = true
+		}
+	}
+
+	migrations := []struct {
+		version int
+		apply   func(*sql.Tx) error
+	}{
+		{version: 1, apply: migrateV1},
+		{version: 2, apply: migrateV2},
+		{version: 3, apply: migrateV3},
+	}
+	for _, migration := range migrations {
+		if applied[migration.version] {
+			continue
+		}
+		if err := s.applyMigration(migration.version, migration.apply); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) applyMigration(version int, apply func(*sql.Tx) error) error {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return fmt.Errorf("开始 v%d 迁移失败: %w", version, err)
 	}
 	defer tx.Rollback()
+	if err := apply(tx); err != nil {
+		return fmt.Errorf("执行 v%d 迁移失败: %w", version, err)
+	}
+	if _, err := tx.Exec(`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, version, formatTime(nowUTC())); err != nil {
+		return fmt.Errorf("记录 v%d 迁移版本失败: %w", version, err)
+	}
+	return tx.Commit()
+}
 
+func migrateV1(tx *sql.Tx) error {
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS sources (
 			id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', source_type TEXT NOT NULL DEFAULT '',
@@ -133,11 +189,284 @@ func (s *Store) migrate() error {
 	}
 	for _, stmt := range stmts {
 		if _, err := tx.Exec(stmt); err != nil {
-			return fmt.Errorf("执行迁移失败: %w", err)
+			return err
 		}
 	}
-	if _, err := tx.Exec(`INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?)`, formatTime(nowUTC())); err != nil {
-		return fmt.Errorf("记录迁移版本失败: %w", err)
+	return nil
+}
+
+func migrateV2(tx *sql.Tx) error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS learning_targets (
+			id TEXT PRIMARY KEY,
+			kp_id TEXT NOT NULL DEFAULT '',
+			source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+			chunk_id TEXT NOT NULL DEFAULT '',
+			subject TEXT NOT NULL DEFAULT '',
+			chapter TEXT NOT NULL DEFAULT '',
+			title TEXT NOT NULL DEFAULT '',
+			action_goal TEXT NOT NULL DEFAULT '',
+			conditions_json TEXT NOT NULL DEFAULT '[]',
+			pitfalls TEXT NOT NULL DEFAULT '',
+			short_example TEXT NOT NULL DEFAULT '',
+			source_locator TEXT NOT NULL DEFAULT '',
+			origin_tag TEXT NOT NULL DEFAULT 'extracted',
+			expansion_state TEXT NOT NULL DEFAULT 'expanded',
+			gap_note TEXT NOT NULL DEFAULT '',
+			original_question_json TEXT NOT NULL DEFAULT '',
+			semantic_version INTEGER NOT NULL DEFAULT 1,
+			state_revision INTEGER NOT NULL DEFAULT 1,
+			status TEXT NOT NULL DEFAULT 'active',
+			merged_into_id TEXT NOT NULL DEFAULT '',
+			personal_tag TEXT NOT NULL DEFAULT '',
+			personal_note TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL);`,
+		`CREATE INDEX IF NOT EXISTS idx_targets_source ON learning_targets(source_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_targets_kp_status ON learning_targets(kp_id, status);`,
+		`CREATE INDEX IF NOT EXISTS idx_targets_subject_status ON learning_targets(subject, status);`,
+		`CREATE INDEX IF NOT EXISTS idx_targets_merged_into ON learning_targets(merged_into_id);`,
+
+		`CREATE TABLE IF NOT EXISTS activities (
+			id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL DEFAULT '',
+			source_id TEXT NOT NULL DEFAULT '',
+			subject TEXT NOT NULL DEFAULT '',
+			kind TEXT NOT NULL DEFAULT 'single_practice',
+			mode TEXT NOT NULL DEFAULT 'practice',
+			title TEXT NOT NULL DEFAULT '',
+			scope_json TEXT NOT NULL DEFAULT '{}',
+			plan_json TEXT NOT NULL DEFAULT '{}',
+			reveal_policy TEXT NOT NULL DEFAULT 'immediate',
+			help_policy TEXT NOT NULL DEFAULT 'allow_help',
+			lifecycle TEXT NOT NULL DEFAULT 'planning',
+			time_limit_sec INTEGER NOT NULL DEFAULT 0,
+			elapsed_sec INTEGER NOT NULL DEFAULT 0,
+			current_item_index INTEGER NOT NULL DEFAULT 0,
+			revision INTEGER NOT NULL DEFAULT 1,
+			submit_op_key TEXT NOT NULL DEFAULT '',
+			submit_payload_hash TEXT NOT NULL DEFAULT '',
+			score_earned REAL NOT NULL DEFAULT 0,
+			score_total REAL NOT NULL DEFAULT 0,
+			help_affected_item_ids_json TEXT NOT NULL DEFAULT '[]',
+			resume_note TEXT NOT NULL DEFAULT '',
+			recommendation_reason TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			submitted_at TEXT NOT NULL DEFAULT '',
+			graded_at TEXT NOT NULL DEFAULT '');`,
+		`CREATE INDEX IF NOT EXISTS idx_activities_session ON activities(session_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_activities_source ON activities(source_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_activities_lifecycle ON activities(lifecycle);`,
+
+		`CREATE TABLE IF NOT EXISTS activity_items (
+			id TEXT PRIMARY KEY,
+			activity_id TEXT NOT NULL REFERENCES activities(id) ON DELETE CASCADE,
+			seq INTEGER NOT NULL DEFAULT 1,
+			kp_id TEXT NOT NULL DEFAULT '',
+			target_id TEXT NOT NULL DEFAULT '',
+			target_semantic_version INTEGER NOT NULL DEFAULT 1,
+			item_origin TEXT NOT NULL DEFAULT 'ai_new',
+			parent_item_id TEXT NOT NULL DEFAULT '',
+			parent_attempt_id TEXT NOT NULL DEFAULT '',
+			retest_weakness_id TEXT NOT NULL DEFAULT '',
+			retest_binding_token TEXT NOT NULL DEFAULT '',
+			frozen_snapshot_json TEXT NOT NULL DEFAULT '{}',
+			discriminative_intent_json TEXT NOT NULL DEFAULT '{}',
+			frozen INTEGER NOT NULL DEFAULT 0,
+			reveal_state TEXT NOT NULL DEFAULT 'hidden',
+			item_status TEXT NOT NULL DEFAULT 'pending',
+			void_reason TEXT NOT NULL DEFAULT '',
+			flagged_unsure INTEGER NOT NULL DEFAULT 0,
+			followup_note TEXT NOT NULL DEFAULT '',
+			draft_text TEXT NOT NULL DEFAULT '',
+			draft_revision INTEGER NOT NULL DEFAULT 0,
+			max_score REAL NOT NULL DEFAULT 1,
+			earned_score REAL NOT NULL DEFAULT 0,
+			active_attempt_id TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL);`,
+		`CREATE INDEX IF NOT EXISTS idx_activity_items_activity_seq ON activity_items(activity_id, seq);`,
+		`CREATE INDEX IF NOT EXISTS idx_activity_items_target ON activity_items(target_id, target_semantic_version);`,
+		`CREATE INDEX IF NOT EXISTS idx_activity_items_active_attempt ON activity_items(active_attempt_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_activity_items_retest_token ON activity_items(retest_binding_token);`,
+
+		`CREATE TABLE IF NOT EXISTS attempts (
+			id TEXT PRIMARY KEY,
+			activity_id TEXT NOT NULL REFERENCES activities(id) ON DELETE CASCADE,
+			item_id TEXT NOT NULL REFERENCES activity_items(id) ON DELETE CASCADE,
+			round_no INTEGER NOT NULL DEFAULT 1,
+			kind TEXT NOT NULL DEFAULT 'initial',
+			op_key TEXT NOT NULL DEFAULT '',
+			payload_hash TEXT NOT NULL DEFAULT '',
+			raw_answer TEXT NOT NULL DEFAULT '',
+			effective_answer TEXT NOT NULL DEFAULT '',
+			revision_ops_json TEXT NOT NULL DEFAULT '[]',
+			grading_status TEXT NOT NULL DEFAULT 'frozen_pending',
+			active_grading_version INTEGER NOT NULL DEFAULT 1,
+			verdict_json TEXT NOT NULL DEFAULT '{}',
+			earned_score REAL NOT NULL DEFAULT 0,
+			max_score REAL NOT NULL DEFAULT 1,
+			is_guess_unverified INTEGER NOT NULL DEFAULT 0,
+			help_displayed_level INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL);`,
+		`CREATE INDEX IF NOT EXISTS idx_attempts_activity_item_round ON attempts(activity_id, item_id, round_no);`,
+		`CREATE INDEX IF NOT EXISTS idx_attempts_item ON attempts(item_id);`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_attempts_op_key ON attempts(activity_id, item_id, op_key) WHERE op_key <> '';`,
+
+		`CREATE TABLE IF NOT EXISTS target_evidence (
+			id TEXT PRIMARY KEY,
+			target_id TEXT NOT NULL DEFAULT '',
+			target_semantic_version INTEGER NOT NULL DEFAULT 1,
+			kp_id TEXT NOT NULL DEFAULT '',
+			activity_id TEXT NOT NULL DEFAULT '',
+			item_id TEXT NOT NULL DEFAULT '',
+			attempt_id TEXT NOT NULL DEFAULT '',
+			grading_version INTEGER NOT NULL DEFAULT 1,
+			task_type TEXT NOT NULL DEFAULT 'apply',
+			help_displayed INTEGER NOT NULL DEFAULT 0,
+			help_level INTEGER NOT NULL DEFAULT 0,
+			independence TEXT NOT NULL DEFAULT 'independent',
+			passed INTEGER NOT NULL DEFAULT 0,
+			score_ratio REAL NOT NULL DEFAULT 0,
+			quote_snippet TEXT NOT NULL DEFAULT '',
+			superseded_by_id TEXT NOT NULL DEFAULT '',
+			observed_at TEXT NOT NULL,
+			created_at TEXT NOT NULL);`,
+		`CREATE INDEX IF NOT EXISTS idx_evidence_target_semantic ON target_evidence(target_id, target_semantic_version);`,
+		`CREATE INDEX IF NOT EXISTS idx_evidence_activity_item ON target_evidence(activity_id, item_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_evidence_attempt ON target_evidence(attempt_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_evidence_superseded ON target_evidence(superseded_by_id);`,
 	}
-	return tx.Commit()
+	for _, stmt := range stmts {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func migrateV3(tx *sql.Tx) error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS error_hypotheses (
+			id TEXT PRIMARY KEY,
+			target_id TEXT NOT NULL DEFAULT '',
+			kp_id TEXT NOT NULL DEFAULT '',
+			source_attempt_id TEXT NOT NULL DEFAULT '',
+			activity_id TEXT NOT NULL DEFAULT '',
+			item_id TEXT NOT NULL DEFAULT '',
+			description TEXT NOT NULL DEFAULT '',
+			student_quote TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'proposed',
+			student_correction TEXT NOT NULL DEFAULT '',
+			confirmed_by TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL);`,
+		`CREATE INDEX IF NOT EXISTS idx_hypotheses_target_status ON error_hypotheses(target_id, status);`,
+		`CREATE INDEX IF NOT EXISTS idx_hypotheses_attempt ON error_hypotheses(source_attempt_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_hypotheses_activity_item ON error_hypotheses(activity_id, item_id);`,
+
+		`CREATE TABLE IF NOT EXISTS help_events (
+			id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL DEFAULT '',
+			activity_id TEXT NOT NULL DEFAULT '',
+			item_id TEXT NOT NULL DEFAULT '',
+			target_id TEXT NOT NULL DEFAULT '',
+			stage TEXT NOT NULL DEFAULT 'requested',
+			help_kind TEXT NOT NULL DEFAULT '',
+			relevant_to_item INTEGER NOT NULL DEFAULT 0,
+			content_preview TEXT NOT NULL DEFAULT '',
+			taints_independence INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL);`,
+		`CREATE INDEX IF NOT EXISTS idx_help_events_activity_item_stage ON help_events(activity_id, item_id, stage);`,
+		`CREATE INDEX IF NOT EXISTS idx_help_events_session ON help_events(session_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_help_events_target ON help_events(target_id);`,
+
+		`CREATE TABLE IF NOT EXISTS grade_appeals (
+			id TEXT PRIMARY KEY,
+			activity_id TEXT NOT NULL DEFAULT '',
+			item_id TEXT NOT NULL DEFAULT '',
+			attempt_id TEXT NOT NULL DEFAULT '',
+			disputed_seqs_json TEXT NOT NULL DEFAULT '[]',
+			student_reason TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'pending',
+			reviewer_rationale TEXT NOT NULL DEFAULT '',
+			prior_verdict_json TEXT NOT NULL DEFAULT '{}',
+			new_verdict_json TEXT NOT NULL DEFAULT '{}',
+			prior_score REAL NOT NULL DEFAULT 0,
+			new_score REAL NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			resolved_at TEXT NOT NULL DEFAULT '');`,
+		`CREATE INDEX IF NOT EXISTS idx_grade_appeals_activity_item ON grade_appeals(activity_id, item_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_grade_appeals_attempt ON grade_appeals(attempt_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_grade_appeals_status ON grade_appeals(status);`,
+
+		`CREATE TABLE IF NOT EXISTS grounding_records (
+			id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL DEFAULT '',
+			activity_id TEXT NOT NULL DEFAULT '',
+			item_id TEXT NOT NULL DEFAULT '',
+			query TEXT NOT NULL DEFAULT '',
+			verification_level TEXT NOT NULL DEFAULT 'insufficient_or_conflict',
+			conclusion TEXT NOT NULL DEFAULT '',
+			evidence_json TEXT NOT NULL DEFAULT '{}',
+			created_at TEXT NOT NULL);`,
+		`CREATE INDEX IF NOT EXISTS idx_grounding_session ON grounding_records(session_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_grounding_activity_item ON grounding_records(activity_id, item_id);`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+
+	columns, err := tableColumns(tx, "weaknesses")
+	if err != nil {
+		return err
+	}
+	alterColumns := []struct {
+		name string
+		ddl  string
+	}{
+		{name: "target_id", ddl: `ALTER TABLE weaknesses ADD COLUMN target_id TEXT NOT NULL DEFAULT ''`},
+		{name: "target_semantic_version", ddl: `ALTER TABLE weaknesses ADD COLUMN target_semantic_version INTEGER NOT NULL DEFAULT 1`},
+		{name: "hypothesis_id", ddl: `ALTER TABLE weaknesses ADD COLUMN hypothesis_id TEXT NOT NULL DEFAULT ''`},
+		{name: "source_attempt_id", ddl: `ALTER TABLE weaknesses ADD COLUMN source_attempt_id TEXT NOT NULL DEFAULT ''`},
+		{name: "next_verify_goal", ddl: `ALTER TABLE weaknesses ADD COLUMN next_verify_goal TEXT NOT NULL DEFAULT ''`},
+		{name: "retest_binding_token", ddl: `ALTER TABLE weaknesses ADD COLUMN retest_binding_token TEXT NOT NULL DEFAULT ''`},
+		{name: "personal_archived", ddl: `ALTER TABLE weaknesses ADD COLUMN personal_archived INTEGER NOT NULL DEFAULT 0`},
+	}
+	for _, col := range alterColumns {
+		if columns[col.name] {
+			continue
+		}
+		if _, err := tx.Exec(col.ddl); err != nil {
+			return fmt.Errorf("扩展 weaknesses.%s 失败: %w", col.name, err)
+		}
+	}
+	return nil
+}
+
+func tableColumns(tx *sql.Tx, table string) (map[string]bool, error) {
+	rows, err := tx.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return nil, fmt.Errorf("读取表 %s 结构失败: %w", table, err)
+	}
+	defer rows.Close()
+	columns := map[string]bool{}
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, columnType string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &pk); err != nil {
+			return nil, fmt.Errorf("读取表 %s 列失败: %w", table, err)
+		}
+		columns[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return columns, nil
 }

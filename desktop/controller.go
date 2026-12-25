@@ -61,13 +61,17 @@ DNS 将域名解析为 IP 地址：浏览器先检查本地缓存，再向递归
 
 // ChatMessage 是工作台对话区的一条消息。
 type ChatMessage struct {
-	Role        string
-	Title       string
-	Body        string
-	Badge       string
-	Timestamp   string
-	MD          markdown.Options
-	SkipHistory bool
+	experimentOpen bool
+	Role           string
+	Title          string
+	Body           string
+	Badge          string
+	Timestamp      string
+	MD             markdown.Options
+	SkipHistory    bool
+	Study          *memory.StudyTurn
+	StudyID        string
+	guideStart     string
 }
 
 // StateOptions 允许单测注入配置目录、凭据存储与窗口。
@@ -80,6 +84,14 @@ type StateOptions struct {
 // AppState 是桌面端单线程 UI 状态与控制器。
 // 所有导出字段仅允许在主线程读写；后台 goroutine 通过 postUI 入队更新。
 type AppState struct {
+	digest          *memory.CourseDigest
+	digestEpoch     uint64
+	courseBack      courseLocation
+	archive         studyArchive
+	desk            learningDesk
+	showPageTargets bool
+	showPointTools  bool
+	studyResolved   map[string]bool
 	// 导航与状态
 	ActiveTab    string
 	Busy         bool
@@ -127,10 +139,14 @@ type AppState struct {
 	StreamingMD      markdown.Options
 	AnswerInput      string
 	ActiveCheckItems []pedagogy.QuestionCheckItem
+	ActiveLegacyKPID string
+	practiceOpen     bool
+	practiceReturn   practicePosition
 	PendingRetry     bool
 	RetryPassedSeqs  []int
 	FreeAskExcerpt   string
 	FreeAskQuestion  string
+	focusChatDraft   bool
 	ShowAddKP        bool
 	NewKPTitle       string
 	NewKPSummary     string
@@ -138,6 +154,52 @@ type AppState struct {
 	ShowManualModal  bool
 	ManualReason     string
 	Traces           []engine.Trace
+
+	// 私人老师学习目标与模式（M1/M3）
+	Targets              []memory.LearningTarget
+	SelectedTargetID     string
+	TeachingMode         memory.TeachingMode
+	ActiveActivity       *memory.Activity
+	ActiveItems          []memory.ActivityItem
+	CurrentItemIndex     int
+	ActiveSnapshot       *pedagogy.FrozenItemSnapshot
+	ActiveIntent         *pedagogy.DiscriminativeIntent
+	ActiveEvidence       []memory.TargetEvidence
+	ActiveHypotheses     []memory.ErrorHypothesis
+	ActiveAppeals        []memory.GradeAppeal
+	ActiveGroundingRecs  []memory.GroundingRecord
+	LatestRecommendation *pedagogy.Recommendation
+	TutorResumeAvailable bool
+	TutorResumeSummary   string
+
+	// 求助边界确认与错因纠正（B5/B6）
+	PendingHelpConfirm         bool
+	PendingHelpPrompt          string
+	PendingHelpQuestion        string
+	PendingHelpKind            string
+	PendingHelpLevel           int
+	SourceShieldUnlockedItemID string
+	PendingClarification       string
+	DraftDirty                 bool
+	ShowHypothesisBar          bool
+	HypothesisCorrection       string
+
+	// M2 知识点库组卷与交卷讲评
+	ExamSelectedTargetIDs map[string]bool
+	ExamNaturalInput      string
+	ExamKindInput         memory.ActivityKind
+	ExamTimeMinutes       int
+	ExamHelpPolicyInput   memory.HelpPolicy
+	PendingExamPlan       *pedagogy.ExamPlan
+	PendingExamActivityID string
+	LatestExamDebrief     *pedagogy.ExamDebrief
+	ExamExportPreview     string
+
+	// M3 申诉弹窗/抽屉状态
+	AppealItemID      string
+	AppealAttemptID   string
+	AppealReasonInput string
+	AppealStatusNote  string
 
 	// 原课件 PDF 预览
 	PDFViewMode      string // "pdf" 原课件预览 | "text" 提取文本预览
@@ -182,6 +244,8 @@ type AppState struct {
 	sourceImageInfos map[string]string
 	sessionMessages  map[string][]ChatMessage
 	pdfServer        *pdfPreviewServer
+	tutorEpoch       uint64
+	activeChat       *chatRequest
 }
 
 // NewAppState 加载配置、凭据与 Harness，并初始化 UI 状态。
@@ -197,21 +261,26 @@ func NewAppState(opts StateOptions) (*AppState, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	st := &AppState{
-		ActiveTab:        TabWorkbench,
-		Cfg:              cfg,
-		configDir:        configDir,
-		secrets:          secrets,
-		window:           opts.Window,
-		ctx:              ctx,
-		cancel:           cancel,
-		SourceEditor:     &editor.State{Buffer: editor.NewBuffer(""), ReadOnly: true, SoftWrap: true},
-		chunkLines:       map[string]int{},
-		sourceImages:     map[string][]byte{},
-		sourceImageInfos: map[string]string{},
-		sessionMessages:  map[string][]ChatMessage{},
-		PluginStatuses:   map[string]string{},
-		PDFViewMode:      "pdf",
-		PDFPage:          1,
+		ActiveTab:             TabWorkbench,
+		Cfg:                   cfg,
+		configDir:             configDir,
+		secrets:               secrets,
+		window:                opts.Window,
+		ctx:                   ctx,
+		cancel:                cancel,
+		SourceEditor:          &editor.State{Buffer: editor.NewBuffer(""), ReadOnly: true, SoftWrap: true},
+		chunkLines:            map[string]int{},
+		sourceImages:          map[string][]byte{},
+		sourceImageInfos:      map[string]string{},
+		sessionMessages:       map[string][]ChatMessage{},
+		PluginStatuses:        map[string]string{},
+		PDFViewMode:           "pdf",
+		PDFPage:               1,
+		TeachingMode:          memory.ModeExplain,
+		ExamSelectedTargetIDs: map[string]bool{},
+		ExamKindInput:         memory.ActivityComprehensiveExam,
+		ExamTimeMinutes:       20,
+		ExamHelpPolicyInput:   memory.HelpWarnBefore,
 	}
 	if srv, err := newPDFPreviewServer(); err == nil {
 		st.pdfServer = srv
@@ -257,6 +326,12 @@ func (s *AppState) Close() error {
 		s.cancel()
 	}
 	s.wg.Wait()
+	// A completed lesson may still be waiting for the next paint. Commit
+	// only the current lesson through its normal context checks. Never
+	// run arbitrary pending UI actions or mark unseen exam help displayed.
+	if req := s.activeChat; req != nil && req.finishStudy != nil {
+		req.finishStudy()
+	}
 	var firstErr error
 	if s.PDFWebView != nil {
 		wv := s.PDFWebView
@@ -391,6 +466,24 @@ func (s *AppState) postFail(prefix string, err error) {
 	})
 }
 
+func (s *AppState) postLegacyFail(opCtx legacyOpContext, resolvedSessionID, prefix string, err error) {
+	msg := prefix
+	if err != nil {
+		if msg != "" {
+			msg += "："
+		}
+		msg += err.Error()
+	}
+	s.postFinish(func() {
+		if !s.matchesLegacyOpContext(opCtx, resolvedSessionID) {
+			return
+		}
+		s.ErrorBanner = msg
+		s.Messages = append(s.Messages, s.newMessage("error", "操作失败", msg, "错误"))
+		s.StreamingText = ""
+	})
+}
+
 func (s *AppState) newMessage(role, title, body, badge string) ChatMessage {
 	return ChatMessage{
 		Role:      role,
@@ -453,22 +546,28 @@ func (s *AppState) buildHarnessConfig(provider llm.Provider) engine.Config {
 			searchKey = strings.TrimSpace(key)
 		}
 	}
+	demoMock := isDemoMockProvider(provider)
 	groundingCfg := grounding.Config{
-		Enabled:  s.Cfg.WebSearchEnabled && strings.TrimSpace(s.Cfg.WebSearchProvider) != "off",
+		Enabled:  !demoMock && s.Cfg.WebSearchEnabled && strings.TrimSpace(s.Cfg.WebSearchProvider) != "off",
 		Provider: s.Cfg.WebSearchProvider,
 		APIKey:   searchKey,
+	}
+	var grounder *grounding.Grounder
+	if groundingCfg.Enabled {
+		grounder = s.buildGrounder(groundingCfg)
 	}
 	return engine.Config{
 		DBPath:               s.Cfg.DBPath,
 		Provider:             provider,
 		AgentSpec:            spec,
 		StyleDirectives:      pack.StyleDirectives,
+		HintStyleOnly:        pack.Builtin && pack.ID == "ladder",
 		WeaknessNoteTemplate: pack.WeaknessNoteTemplate,
 		NotesDir:             s.Cfg.NotesDir,
 		GuardConfig:          &guardCfg,
 		PassThreshold:        guardCfg.PassThreshold,
 		Grounding:            groundingCfg,
-		Grounder:             s.buildGrounder(groundingCfg),
+		Grounder:             grounder,
 	}
 }
 
@@ -507,6 +606,7 @@ func (s *AppState) ReloadHarness() error {
 	old := s.harness
 	s.harness = newHarness
 	s.provider = provider
+	s.rebuildCourseMemory()
 	if old != nil {
 		_ = old.Close()
 	}
@@ -794,7 +894,8 @@ func (s *AppState) loadPDFPreview(src memory.Source, page int) {
 	}
 	s.PDFFileAvailable = true
 	s.PDFPage = page
-	if s.window == nil {
+	// Defer native WebView creation until the learner opens the document.
+	if !wbRightOpen || wbRightTab != "source" || s.window == nil || !embeddedPDFEnabled() || s.PDFViewMode == "text" {
 		return
 	}
 	if s.PDFWebView == nil || s.PDFWebView.IsDestroyed() {
@@ -1158,11 +1259,24 @@ func (s *AppState) RefreshAll() {
 		}
 	}
 	if s.SelectedSourceID == "" && len(s.Sources) > 0 {
-		s.selectSourceInternal(s.Sources[0].ID, true)
+		first := s.Sources[0]
+		// The last lesson can belong to an older import.
+		if sessions, err := s.harness.ListSessions(""); err == nil {
+			latest := first.CreatedAt
+			for _, session := range sessions {
+				if session.Mode == memory.SessionStudy && session.UpdatedAt.After(latest) {
+					if src, ok := findSource(s.Sources, session.SourceID); ok {
+						first, latest = src, session.UpdatedAt
+					}
+				}
+			}
+		}
+		s.selectSourceInternal(first.ID, true)
 	}
 	s.refreshWeaknessesInternal()
 	s.searchQuickRefInternal()
 	s.refreshTracesInternal()
+	s.RefreshTutorStateInternal()
 }
 
 // saveCurrentSessionMessages 将当前对话流副本缓存到当前会话 ID 下，切换资料/会话前调用。
@@ -1245,20 +1359,123 @@ func formatFreeAskBody(reply string, citations []memory.Citation, offTopic bool)
 	return body
 }
 
-// loadSessionMessagesFromStore 从 SQLite events 重建干净的会话消息与最近一条考题的评分键。
-func (s *AppState) loadSessionMessagesFromStore(sessionID string) ([]ChatMessage, []pedagogy.QuestionCheckItem) {
+type restoredLegacySessionState struct {
+	KPID            string
+	CheckItems      []pedagogy.QuestionCheckItem
+	PendingRetry    bool
+	RetryPassedSeqs []int
+	HintLevel       int
+	HasActiveLegacy bool
+}
+
+func applyLegacySessionStateEvent(state *restoredLegacySessionState, ev memory.Event) {
+	if state == nil {
+		return
+	}
+	switch ev.EventType {
+	case "ask_question":
+		var p struct {
+			CheckItems []pedagogy.QuestionCheckItem `json:"check_items"`
+		}
+		if err := json.Unmarshal([]byte(ev.PayloadJSON), &p); err != nil {
+			return
+		}
+		state.HasActiveLegacy = true
+		state.KPID = strings.TrimSpace(ev.KPID)
+		state.CheckItems = append([]pedagogy.QuestionCheckItem(nil), p.CheckItems...)
+		state.PendingRetry = false
+		state.RetryPassedSeqs = nil
+		state.HintLevel = 0
+	case "hint":
+		var p struct {
+			Level int `json:"level"`
+		}
+		if err := json.Unmarshal([]byte(ev.PayloadJSON), &p); err != nil {
+			return
+		}
+		evKPID := strings.TrimSpace(ev.KPID)
+		if state.HasActiveLegacy &&
+			(state.KPID == "" || evKPID == "" || evKPID == state.KPID) &&
+			p.Level > 0 && p.Level > state.HintLevel {
+			state.HintLevel = pedagogy.ClampHintLevel(p.Level)
+		}
+	case "grade":
+		var p struct {
+			CanRetry   bool  `json:"can_retry"`
+			PassedSeqs []int `json:"passed_seqs"`
+		}
+		if err := json.Unmarshal([]byte(ev.PayloadJSON), &p); err != nil {
+			return
+		}
+		evKPID := strings.TrimSpace(ev.KPID)
+		if state.HasActiveLegacy && state.KPID != "" && evKPID != "" && evKPID != state.KPID {
+			return
+		}
+		if p.CanRetry {
+			state.HasActiveLegacy = true
+			state.PendingRetry = true
+			state.RetryPassedSeqs = append([]int(nil), p.PassedSeqs...)
+		} else {
+			*state = restoredLegacySessionState{}
+		}
+	case "give_up":
+		evKPID := strings.TrimSpace(ev.KPID)
+		if state.HasActiveLegacy && state.KPID != "" && evKPID != "" && evKPID != state.KPID {
+			return
+		}
+		*state = restoredLegacySessionState{}
+	}
+}
+
+func (s *AppState) applyRestoredLegacyStateInternal(legacy restoredLegacySessionState) {
+	s.ActiveCheckItems = append([]pedagogy.QuestionCheckItem(nil), legacy.CheckItems...)
+	s.PendingRetry = legacy.PendingRetry
+	s.RetryPassedSeqs = append([]int(nil), legacy.RetryPassedSeqs...)
+	s.CurrentHintLevel = legacy.HintLevel
+	s.ActiveLegacyKPID = legacy.KPID
+	if legacy.HasActiveLegacy && legacy.KPID != "" {
+		s.SelectedKPID = legacy.KPID
+	}
+}
+
+// loadSessionMessagesFromStore 从 SQLite events 重建干净的会话消息与传统题状态。
+func (s *AppState) loadSessionMessagesFromStore(sessionID string) ([]ChatMessage, restoredLegacySessionState) {
+	msgs, legacy, _ := s.loadSessionMessagesFromStoreChecked(sessionID)
+	return msgs, legacy
+}
+
+// loadSessionMessagesFromStoreChecked 在读取成功时返回 true，避免瞬时读取失败清空当前界面与缓存。
+func (s *AppState) loadSessionMessagesFromStoreChecked(sessionID string) ([]ChatMessage, restoredLegacySessionState, bool) {
 	if s.harness == nil || s.harness.Store() == nil || strings.TrimSpace(sessionID) == "" {
-		return nil, nil
+		return nil, restoredLegacySessionState{}, false
 	}
 	events, err := s.harness.Store().ListEvents(sessionID, 0)
 	if err != nil {
 		s.ErrorBanner = "读取会话历史失败：" + err.Error()
-		return nil, nil
+		return nil, restoredLegacySessionState{}, false
 	}
 	msgs := make([]ChatMessage, 0, len(events))
-	var lastCheckItems []pedagogy.QuestionCheckItem
+	var legacy restoredLegacySessionState
+	var guide memory.Event
 	for _, ev := range events {
+		applyLegacySessionStateEvent(&legacy, ev)
 		switch ev.EventType {
+		case studyGuideEvent:
+			guide = ev
+		case memory.StudyTurnEvent:
+			var turn memory.StudyTurn
+			if json.Unmarshal([]byte(ev.PayloadJSON), &turn) == nil && turn.TargetID != "" && turn.Reply != "" {
+				msgs = append(msgs, studyMessages(ev, turn)...)
+			}
+		case studyInterruptedEvent:
+			var turn memory.StudyTurn
+			if json.Unmarshal([]byte(ev.PayloadJSON), &turn) == nil && turn.TargetID != "" && turn.Question != "" {
+				msgs = append(msgs, interruptedStudyMessage(turn, ev.CreatedAt))
+			}
+		case memory.NotebookEditEvent:
+			s.applyMemoryChange(ev)
+		case studyReviewEvent:
+			s.applyStudyReview(ev)
 		case "ask_question":
 			var p struct {
 				Question   string                       `json:"question"`
@@ -1268,7 +1485,6 @@ func (s *AppState) loadSessionMessagesFromStore(sessionID string) ([]ChatMessage
 				continue
 			}
 			msgs = append(msgs, newMessageAt("tutor", "考察题", p.Question, "出题", ev.CreatedAt))
-			lastCheckItems = append([]pedagogy.QuestionCheckItem(nil), p.CheckItems...)
 		case "hint":
 			var p struct {
 				Level   int              `json:"level"`
@@ -1344,21 +1560,39 @@ func (s *AppState) loadSessionMessagesFromStore(sessionID string) ([]ChatMessage
 			}
 		}
 	}
-	return msgs, lastCheckItems
+	if len(msgs) == 0 && guide.ID != "" {
+		msgs = s.restoreGuide(guide)
+	}
+	return msgs, legacy, true
 }
 
-// restoreSessionMessages 优先使用内存缓存恢复消息，并同步从 events 还原评分键。
-func (s *AppState) restoreSessionMessages(sessionID string) ([]ChatMessage, []pedagogy.QuestionCheckItem) {
+func (s *AppState) legacySessionStateFromStore(sessionID string) restoredLegacySessionState {
+	if s.harness == nil || s.harness.Store() == nil || strings.TrimSpace(sessionID) == "" {
+		return restoredLegacySessionState{}
+	}
+	events, err := s.harness.Store().ListEvents(sessionID, 0)
+	if err != nil {
+		return restoredLegacySessionState{}
+	}
+	var state restoredLegacySessionState
+	for _, ev := range events {
+		applyLegacySessionStateEvent(&state, ev)
+	}
+	return state
+}
+
+// restoreSessionMessages 优先使用内存缓存恢复消息，并同步从 events 还原传统题状态。
+func (s *AppState) restoreSessionMessages(sessionID string) ([]ChatMessage, restoredLegacySessionState) {
 	if s.sessionMessages == nil {
 		s.sessionMessages = map[string][]ChatMessage{}
 	}
 	if cached, ok := s.sessionMessages[sessionID]; ok {
-		_, items := s.loadSessionMessagesFromStore(sessionID)
-		return append([]ChatMessage(nil), cached...), items
+		_, legacy := s.loadSessionMessagesFromStore(sessionID)
+		return append([]ChatMessage(nil), cached...), legacy
 	}
-	msgs, items := s.loadSessionMessagesFromStore(sessionID)
+	msgs, legacy := s.loadSessionMessagesFromStore(sessionID)
 	s.sessionMessages[sessionID] = append([]ChatMessage(nil), msgs...)
-	return msgs, items
+	return msgs, legacy
 }
 
 func (s *AppState) selectSourceInternal(sourceID string, resetHint bool) {
@@ -1388,11 +1622,17 @@ func (s *AppState) selectSourceInternal(sourceID string, resetHint bool) {
 	if len(sessions) > 0 {
 		sc := sessions[0]
 		s.ActiveSession = &sc
-		s.Messages, s.ActiveCheckItems = s.restoreSessionMessages(sc.ID)
+		var legacy restoredLegacySessionState
+		s.Messages, legacy = s.restoreSessionMessages(sc.ID)
+		s.applyRestoredLegacyStateInternal(legacy)
 	} else {
 		s.ActiveSession = nil
 		s.Messages = nil
 		s.ActiveCheckItems = nil
+		s.ActiveLegacyKPID = ""
+		s.PendingRetry = false
+		s.RetryPassedSeqs = nil
+		s.CurrentHintLevel = 0
 		if sess, err := s.harness.StartStudySession(sourceID, ""); err == nil {
 			sc := sess
 			s.ActiveSession = &sc
@@ -1401,11 +1641,15 @@ func (s *AppState) selectSourceInternal(sourceID string, resetHint bool) {
 			s.ErrorBanner = "创建学习会话失败：" + err.Error()
 		}
 	}
-	s.PendingRetry = false
-	s.RetryPassedSeqs = nil
 	s.StreamingText = ""
 	s.AnswerInput = ""
-	s.StatusBanner = "已切换资料：" + src.Title
+	s.StatusBanner = ""
+	s.resetTutorStateInternal()
+	s.RefreshTutorStateInternal()
+	if len(s.Messages) == 1 && s.studying() && tutorTargetExists(s.Targets, s.Messages[0].guideStart) {
+		s.SelectTarget(s.Messages[0].guideStart)
+	}
+	s.resumeStudy()
 }
 
 // ---------- 工作台 ----------
@@ -1445,11 +1689,32 @@ func (s *AppState) finishImportInWorker(h *engine.Harness, outcome engine.Import
 	}
 	chunks, _ := h.ListChunks(sourceID)
 	kps, _ := h.ListKnowledgePoints(memory.KPFilter{SourceID: sourceID})
-	sess, sessErr := h.StartStudySession(sourceID, "")
-	cardCount := 0
-	if outcome.Extraction != nil {
-		cardCount = len(outcome.Extraction.QuickRefCards)
+	targets, _ := h.ListLearningTargets(memory.TargetFilter{SourceID: sourceID})
+	if len(targets) == 0 && outcome.Outline != nil {
+		targets = append(targets, outcome.Outline.Targets...)
 	}
+	// Reuse an existing study session for this source instead of creating a
+	// duplicate when an import is retried or the same material is re-imported.
+	var sess memory.Session
+	var sessErr error
+	if sessions, err := h.ListSessions(""); err == nil {
+		for _, candidate := range sessions {
+			if candidate.SourceID != sourceID || candidate.Mode != memory.SessionStudy {
+				continue
+			}
+			if sess.ID == "" || candidate.UpdatedAt.After(sess.UpdatedAt) {
+				sess = candidate
+			}
+		}
+	}
+	if sess.ID == "" {
+		sess, sessErr = h.StartStudySession(sourceID, "")
+	}
+	var intro knowledge.LessonIntro
+	if outcome.Extraction != nil {
+		intro = outcome.Extraction.Intro
+	}
+	guide := buildStudyGuide(source, chunks, kps, targets, intro)
 	info := ""
 	if outcome.Ingest != nil && outcome.Ingest.Image != nil {
 		if len(imageData) == 0 {
@@ -1480,8 +1745,10 @@ func (s *AppState) finishImportInWorker(h *engine.Harness, outcome engine.Import
 		s.PendingRetry = false
 		s.RetryPassedSeqs = nil
 		s.ActiveCheckItems = nil
+		s.ActiveLegacyKPID = ""
 		s.FreeAskExcerpt = ""
 		s.FreeAskQuestion = ""
+		wbRightOpen, wbRightTab = false, "source"
 		s.SourceSessions = s.listStudySessionsForSource(sourceID)
 		if len(imageData) > 0 {
 			if s.sourceImages == nil {
@@ -1502,33 +1769,44 @@ func (s *AppState) finishImportInWorker(h *engine.Harness, outcome engine.Import
 		} else {
 			s.PDFFileAvailable = false
 		}
-		if kp, ok := firstEnabledKP(kps); ok {
-			s.SelectedKPID = kp.ID
-			s.scrollToChunk(kp.ChunkID)
-			if s.PDFFileAvailable {
-				s.JumpPDFPage(s.pdfPageForKP(kp))
+		var startKP *memory.KnowledgePoint
+		if guide.StartKPID != "" {
+			if kp, ok := findKP(kps, guide.StartKPID); ok {
+				startKP = &kp
 			}
-		} else if len(kps) > 0 {
-			s.SelectedKPID = kps[0].ID
-			s.scrollToChunk(kps[0].ChunkID)
+		}
+		if startKP == nil {
+			if kp, ok := firstEnabledKP(kps); ok {
+				startKP = &kp
+			} else if len(kps) > 0 {
+				kp := kps[0]
+				startKP = &kp
+			}
+		}
+		if startKP != nil {
+			s.SelectedKPID = startKP.ID
+			s.scrollToChunk(startKP.ChunkID)
 			if s.PDFFileAvailable {
-				s.JumpPDFPage(s.pdfPageForKP(kps[0]))
+				s.JumpPDFPage(s.pdfPageForKP(*startKP))
 			}
 		} else {
 			s.SelectedKPID = ""
 		}
-		importBody := fmt.Sprintf("已导入《%s》：抽取 %d 个考点、%d 张速查卡。", source.Title, len(kps), cardCount)
-		if len(warnings) > 0 {
-			importBody += "\n⚠️ 解析提示：\n- " + strings.Join(warnings, "\n- ")
+		if guide.StartTargetID != "" {
+			s.SelectedTargetID = guide.StartTargetID
 		}
-		s.Messages = []ChatMessage{s.newMessage("system", "资料已导入", importBody, "导入")}
-		if s.ActiveSession != nil && s.ActiveSession.ID != "" {
-			if s.sessionMessages == nil {
-				s.sessionMessages = map[string][]ChatMessage{}
-			}
-			cp := make([]ChatMessage, len(s.Messages))
-			copy(cp, s.Messages)
-			s.sessionMessages[s.ActiveSession.ID] = cp
+		importBody := guide.Body
+		if len(warnings) > 0 {
+			importBody += "\n\n⚠️ 解析提示：\n- " + strings.Join(warnings, "\n- ")
+		}
+		s.Messages = nil
+		if s.ActiveSession != nil {
+			var legacy restoredLegacySessionState
+			s.Messages, legacy = s.restoreSessionMessages(s.ActiveSession.ID)
+			s.applyRestoredLegacyStateInternal(legacy)
+		}
+		if len(s.Messages) == 0 {
+			s.showImportGuide(source, guide.StartTargetID, importBody)
 		}
 		s.Traces = traces
 		s.searchQuickRefInternal()
@@ -1536,7 +1814,13 @@ func (s *AppState) finishImportInWorker(h *engine.Harness, outcome engine.Import
 		if len(warnings) > 0 {
 			status += fmt.Sprintf("（含 %d 条解析提示）", len(warnings))
 		}
-		s.StatusBanner = status
+		s.StatusBanner = ""
+		if len(warnings) > 0 {
+			s.StatusBanner = status
+		}
+		s.RefreshTutorStateInternal()
+		s.resumeStudy()
+		s.refreshRecommendationInternal("")
 	})
 }
 
@@ -1548,9 +1832,30 @@ func (s *AppState) ImportFileAsync(path string) {
 		return
 	}
 	s.launchOp("正在导入资料…", func(h *engine.Harness, ctx context.Context) {
+		// A retry of the same local file should not pay for extraction twice
+		// or replace an in-progress conversation with a fresh session.
+		if sources, err := h.ListSources(""); err == nil {
+			for _, src := range sources {
+				if src.OriginPath != path || src.ContentHash == "" {
+					continue
+				}
+				data, err := os.ReadFile(path)
+				if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != src.ContentHash {
+					continue
+				}
+				s.postFinish(func() {
+					if s.SelectedSourceID != src.ID {
+						s.selectSourceInternal(src.ID, true)
+					}
+					s.ActiveTab = TabWorkbench
+					s.StatusBanner = "已打开这份资料，保留原有学习记录。"
+				})
+				return
+			}
+		}
 		outcome, err := h.ImportFile(ctx, path, ingest.Options{}, knowledge.ExtractOptions{})
 		if err != nil {
-			s.postFail("导入资料失败", err)
+			s.postFail("无法导入这份资料，请检查文件是否可读", err)
 			return
 		}
 		s.finishImportInWorker(h, outcome, nil)
@@ -1669,6 +1974,7 @@ func (s *AppState) SelectSource(sourceID string) {
 	s.PendingRetry = false
 	s.RetryPassedSeqs = nil
 	s.ActiveCheckItems = nil
+	s.ActiveLegacyKPID = ""
 	s.selectSourceInternal(sourceID, true)
 }
 
@@ -1706,6 +2012,12 @@ func (s *AppState) StartNewSourceSession(sourceID string) {
 		return
 	}
 	s.saveCurrentSessionMessages()
+	if s.activeActivityBelongsToCurrentSession() && s.ActiveActivity != nil &&
+		(s.ActiveActivity.Lifecycle == memory.LifecyclePlanning || s.ActiveActivity.Lifecycle == memory.LifecycleActive) {
+		if item, ok := s.currentTutorItem(); ok && item.DraftText != s.AnswerInput {
+			s.SaveActiveItemDraft(s.AnswerInput)
+		}
+	}
 	if sourceID != s.SelectedSourceID {
 		src, ok := s.resolveSource(sourceID)
 		if !ok {
@@ -1721,6 +2033,12 @@ func (s *AppState) StartNewSourceSession(sourceID string) {
 	}
 	sc := sess
 	s.ActiveSession = &sc
+	s.clearTutorActivityInternal(false)
+	s.LatestExamDebrief = nil
+	s.PendingExamPlan = nil
+	s.PendingExamActivityID = ""
+	s.SourceShieldUnlockedItemID = ""
+	s.bumpTutorEpoch()
 	s.SourceSessions = s.listStudySessionsForSource(sourceID)
 	if s.sessionMessages == nil {
 		s.sessionMessages = map[string][]ChatMessage{}
@@ -1730,12 +2048,17 @@ func (s *AppState) StartNewSourceSession(sourceID string) {
 	s.PendingRetry = false
 	s.RetryPassedSeqs = nil
 	s.ActiveCheckItems = nil
+	s.ActiveLegacyKPID = ""
 	s.CurrentHintLevel = 0
 	s.StreamingText = ""
 	s.AnswerInput = ""
 	s.ActiveTab = TabWorkbench
 	s.ErrorBanner = ""
+	s.FreeAskQuestion, s.FreeAskExcerpt = "", ""
+	wbComposerMode = "auto"
 	s.StatusBanner = "已开启新对话"
+	s.rebuildCourseMemory()
+	s.refreshRecommendationInternal("")
 }
 
 // SelectSession 切换到指定历史学习会话并还原其对话与评分键。
@@ -1750,6 +2073,12 @@ func (s *AppState) SelectSession(sessionID string) {
 		return
 	}
 	s.saveCurrentSessionMessages()
+	if s.activeActivityBelongsToCurrentSession() && s.ActiveActivity != nil &&
+		(s.ActiveActivity.Lifecycle == memory.LifecyclePlanning || s.ActiveActivity.Lifecycle == memory.LifecycleActive) {
+		if item, ok := s.currentTutorItem(); ok && item.DraftText != s.AnswerInput {
+			s.SaveActiveItemDraft(s.AnswerInput)
+		}
+	}
 	var target memory.Session
 	found := false
 	for _, sess := range s.SourceSessions {
@@ -1776,19 +2105,26 @@ func (s *AppState) SelectSession(sessionID string) {
 	}
 	sc := target
 	s.ActiveSession = &sc
+	s.clearTutorActivityInternal(false)
+	s.LatestExamDebrief = nil
+	s.PendingExamPlan = nil
+	s.PendingExamActivityID = ""
+	s.SourceShieldUnlockedItemID = ""
+	s.bumpTutorEpoch()
 	s.SourceSessions = s.listStudySessionsForSource(sc.SourceID)
-	s.Messages, s.ActiveCheckItems = s.restoreSessionMessages(sc.ID)
-	s.PendingRetry = false
-	s.RetryPassedSeqs = nil
-	s.CurrentHintLevel = 0
+	var legacy restoredLegacySessionState
+	s.Messages, legacy = s.restoreSessionMessages(sc.ID)
+	s.applyRestoredLegacyStateInternal(legacy)
 	s.StreamingText = ""
 	s.AnswerInput = ""
 	s.ActiveTab = TabWorkbench
 	s.ErrorBanner = ""
 	s.StatusBanner = "已切换至历史对话"
+	s.RefreshTutorStateInternal()
+	s.resumeStudy()
 }
 
-// SelectKP 选中考点、清零提示等级并滚动到对应原文切片。
+// SelectKP 选中考点；若当前会话存在同考点活跃传统题则保留/还原其状态，否则清零提示与补答状态，并滚动到对应原文切片。
 func (s *AppState) SelectKP(kpID string) {
 	kpID = strings.TrimSpace(kpID)
 	if kpID == "" {
@@ -1813,33 +2149,151 @@ func (s *AppState) SelectKP(kpID string) {
 	}
 	s.ErrorBanner = ""
 	s.SelectedKPID = kpID
-	s.CurrentHintLevel = 0
-	s.PendingRetry = false
-	s.RetryPassedSeqs = nil
-	s.ActiveCheckItems = nil
+	if s.harness != nil && s.ActiveSession != nil && strings.TrimSpace(s.ActiveSession.ID) != "" {
+		legacy := s.legacySessionStateFromStore(s.ActiveSession.ID)
+		if legacy.HasActiveLegacy && legacy.KPID == kpID {
+			s.applyRestoredLegacyStateInternal(legacy)
+		} else {
+			s.CurrentHintLevel = 0
+			s.PendingRetry = false
+			s.RetryPassedSeqs = nil
+			s.ActiveCheckItems = nil
+			s.ActiveLegacyKPID = ""
+		}
+	} else if kpID == strings.TrimSpace(s.ActiveLegacyKPID) {
+		// 纯内存场景下重点击当前活跃传统题考点，保留原题绑定与提示等级。
+	} else {
+		s.CurrentHintLevel = 0
+		s.PendingRetry = false
+		s.RetryPassedSeqs = nil
+		s.ActiveCheckItems = nil
+		s.ActiveLegacyKPID = ""
+	}
 	s.scrollToChunk(kp.ChunkID)
 	if s.PDFFileAvailable {
 		s.JumpPDFPage(s.pdfPageForKP(kp))
 	}
+	s.choosePointTarget(kp)
 	s.StatusBanner = "已选择考点：" + kp.Title
 }
 
-func (s *AppState) ensureSessionInWorker(h *engine.Harness, sessionID, sourceID, title string) (string, bool) {
+type legacyOpContext struct {
+	SessionID string
+	SourceID  string
+	KPID      string
+	Epoch     uint64
+}
+
+func (s *AppState) captureLegacyOpContext(kpID, sourceID string) legacyOpContext {
+	opCtx := legacyOpContext{
+		KPID:     strings.TrimSpace(kpID),
+		SourceID: strings.TrimSpace(sourceID),
+		Epoch:    s.tutorEpoch,
+	}
+	if s.ActiveSession != nil {
+		opCtx.SessionID = strings.TrimSpace(s.ActiveSession.ID)
+	}
+	return opCtx
+}
+
+func (s *AppState) matchesLegacyOpContext(opCtx legacyOpContext, resolvedSessionID string) bool {
+	if s.tutorEpoch != opCtx.Epoch {
+		return false
+	}
+	if opCtx.SourceID != "" && strings.TrimSpace(s.SelectedSourceID) != opCtx.SourceID {
+		return false
+	}
+	targetSessionID := strings.TrimSpace(resolvedSessionID)
+	if targetSessionID == "" {
+		targetSessionID = strings.TrimSpace(opCtx.SessionID)
+	}
+	currentSessionID := ""
+	if s.ActiveSession != nil {
+		currentSessionID = strings.TrimSpace(s.ActiveSession.ID)
+	}
+	if targetSessionID != "" {
+		return currentSessionID == targetSessionID
+	}
+	return currentSessionID == ""
+}
+
+func (s *AppState) invalidateStaleLegacyOpResult(sessionID, sourceID string, traces []engine.Trace) {
+	trimmedSession := strings.TrimSpace(sessionID)
+	trimmedSource := strings.TrimSpace(sourceID)
+	sameSource := trimmedSource == "" || strings.TrimSpace(s.SelectedSourceID) == trimmedSource
+	activeSessionMatch := trimmedSession != "" && s.ActiveSession != nil &&
+		strings.TrimSpace(s.ActiveSession.ID) == trimmedSession && sameSource
+	if activeSessionMatch {
+		msgs, legacy, ok := s.loadSessionMessagesFromStoreChecked(trimmedSession)
+		if ok {
+			if s.sessionMessages != nil && sessionID != trimmedSession {
+				delete(s.sessionMessages, sessionID)
+			}
+			s.Messages = msgs
+			if s.sessionMessages == nil {
+				s.sessionMessages = map[string][]ChatMessage{}
+			}
+			s.sessionMessages[trimmedSession] = append([]ChatMessage(nil), msgs...)
+			s.StreamingText = ""
+			hasActiveTutor := s.ActiveActivity != nil &&
+				(s.ActiveActivity.Lifecycle == memory.LifecyclePlanning ||
+					s.ActiveActivity.Lifecycle == memory.LifecycleActive ||
+					s.ActiveActivity.Lifecycle == memory.LifecycleSubmitted)
+			if !hasActiveTutor {
+				if legacy.HasActiveLegacy && s.ActiveActivity != nil {
+					s.clearTutorActivityInternal(false)
+					s.LatestExamDebrief = nil
+					s.SourceShieldUnlockedItemID = ""
+				}
+				s.applyRestoredLegacyStateInternal(legacy)
+			}
+		}
+	} else if s.sessionMessages != nil && sessionID != "" {
+		delete(s.sessionMessages, sessionID)
+		if trimmedSession != "" && trimmedSession != sessionID {
+			delete(s.sessionMessages, trimmedSession)
+		}
+	}
+	if trimmedSource == "" || strings.TrimSpace(s.SelectedSourceID) != trimmedSource {
+		return
+	}
+	selectedKPID := s.SelectedKPID
+	s.Traces = traces
+	s.reloadKPsForSourceInternal(trimmedSource)
+	s.SelectedKPID = selectedKPID
+	s.refreshWeaknessesInternal()
+}
+
+func (s *AppState) ensureSessionInWorker(h *engine.Harness, sessionID, sourceID, title string, opCtx legacyOpContext) (string, bool) {
 	if strings.TrimSpace(sessionID) != "" {
 		return sessionID, true
 	}
 	sess, err := h.StartStudySession(sourceID, title)
 	if err != nil {
-		s.postFail("创建学习会话失败", err)
+		s.postLegacyFail(opCtx, "", "创建学习会话失败", err)
 		return "", false
 	}
 	sc := sess
-	s.postUI(func() { s.ActiveSession = &sc })
+	s.postUI(func() {
+		if s.tutorEpoch == opCtx.Epoch {
+			s.ActiveSession = &sc
+		}
+	})
 	return sess.ID, true
+}
+
+func isActiveAfterSubmitExam(activity memory.Activity) bool {
+	return isExamActivity(activity) &&
+		activity.RevealPolicy == memory.RevealAfterSubmit &&
+		activity.Lifecycle == memory.LifecycleActive
 }
 
 // AskQuestionAsync 流式生成考察题并归档到对话记录。
 func (s *AppState) AskQuestionAsync() {
+	if s.IsAfterSubmitExamActive() {
+		s.ErrorBanner = "当前整卷尚未交卷，请先完成并点击「交卷讲评」，或点「新对话」另开学习会话。"
+		return
+	}
 	kp, ok := s.SelectedKP()
 	kpID := s.SelectedKPID
 	if !ok && kpID == "" {
@@ -1857,14 +2311,60 @@ func (s *AppState) AskQuestionAsync() {
 	if s.ActiveSession != nil {
 		sid = s.ActiveSession.ID
 	}
+	if s.harness != nil && sid != "" {
+		activities, listErr := s.harness.ListActivities(memory.ActivityFilter{SessionID: sid})
+		if listErr != nil {
+			s.ErrorBanner = "读取当前学习活动失败：" + listErr.Error()
+			return
+		}
+		for _, activity := range activities {
+			if isActiveAfterSubmitExam(activity) {
+				s.ErrorBanner = "当前整卷尚未交卷，请先完成并点击「交卷讲评」，或点「新对话」另开学习会话。"
+				return
+			}
+		}
+		for _, activity := range activities {
+			if activity.Lifecycle != memory.LifecyclePlanning && activity.Lifecycle != memory.LifecycleActive {
+				continue
+			}
+			if err := s.harness.Store().UpdateActivityState(memory.Activity{
+				ID:        activity.ID,
+				Lifecycle: memory.LifecycleClosed,
+			}); err != nil {
+				s.ErrorBanner = "关闭当前学习活动失败：" + err.Error()
+				return
+			}
+		}
+	}
+	if s.ActiveActivity != nil {
+		if s.harness != nil &&
+			!isActiveAfterSubmitExam(*s.ActiveActivity) &&
+			(s.ActiveActivity.Lifecycle == memory.LifecyclePlanning || s.ActiveActivity.Lifecycle == memory.LifecycleActive) {
+			if err := s.harness.Store().UpdateActivityState(memory.Activity{
+				ID:        s.ActiveActivity.ID,
+				Lifecycle: memory.LifecycleClosed,
+			}); err != nil {
+				s.ErrorBanner = "关闭当前学习活动失败：" + err.Error()
+				return
+			}
+		}
+		s.clearTutorActivityInternal(false)
+		s.LatestExamDebrief = nil
+		s.SourceShieldUnlockedItemID = ""
+		s.bumpTutorEpoch()
+	}
+	s.PendingExamPlan = nil
+	s.PendingExamActivityID = ""
 	s.StreamingText = ""
 	s.AnswerInput = ""
 	s.CurrentHintLevel = 0
 	s.PendingRetry = false
 	s.RetryPassedSeqs = nil
 	s.ActiveCheckItems = nil
+	s.ActiveLegacyKPID = ""
+	opCtx := s.captureLegacyOpContext(kpID, sourceID)
 	s.launchOp("正在生成考察题…", func(h *engine.Harness, ctx context.Context) {
-		sessionID, ok := s.ensureSessionInWorker(h, sid, sourceID, title)
+		sessionID, ok := s.ensureSessionInWorker(h, sid, sourceID, title, opCtx)
 		if !ok {
 			return
 		}
@@ -1874,21 +2374,34 @@ func (s *AppState) AskQuestionAsync() {
 			OnChunk: func(chunk llm.StreamChunk) error {
 				if chunk.Delta != "" {
 					delta := chunk.Delta
-					s.postUI(func() { s.StreamingText += delta })
+					s.postUI(func() {
+						if !s.matchesLegacyOpContext(opCtx, sessionID) {
+							return
+						}
+						s.StreamingText += delta
+					})
 				}
 				return nil
 			},
 		})
 		if err != nil {
-			s.postFail("生成考察题失败", err)
+			s.postLegacyFail(opCtx, sessionID, "生成考察题失败", err)
 			return
 		}
 		traces := h.RecentTraces(50)
 		s.postFinish(func() {
+			if !s.matchesLegacyOpContext(opCtx, sessionID) {
+				s.invalidateStaleLegacyOpResult(sessionID, sourceID, traces)
+				return
+			}
 			s.StreamingText = ""
 			s.ActiveCheckItems = append([]pedagogy.QuestionCheckItem(nil), res.CheckItems...)
+			wbComposerMode = "auto"
+			s.ActiveLegacyKPID = kpID
+			s.SelectedKPID = kpID
 			s.PendingRetry = false
 			s.RetryPassedSeqs = nil
+			s.CurrentHintLevel = 0
 			s.Messages = append(s.Messages, s.newMessage("tutor", "考察题", res.Question, "出题"))
 			s.Traces = traces
 			s.StatusBanner = "已生成考察题，请先独立作答。"
@@ -1911,6 +2424,9 @@ func guardBadge(action guardrail.Action) string {
 
 // RequestHintAsync 请求分级提示并展示护栏动作徽章。
 func (s *AppState) RequestHintAsync(level int) {
+	if strings.TrimSpace(s.ActiveLegacyKPID) != "" {
+		s.SelectedKPID = strings.TrimSpace(s.ActiveLegacyKPID)
+	}
 	kp, ok := s.SelectedKP()
 	kpID := s.SelectedKPID
 	if !ok && kpID == "" {
@@ -1931,8 +2447,9 @@ func (s *AppState) RequestHintAsync(level int) {
 		sid = s.ActiveSession.ID
 	}
 	history := s.buildContextHistory()
+	opCtx := s.captureLegacyOpContext(kpID, sourceID)
 	s.launchOp(fmt.Sprintf("正在生成 L%d 提示…", lvl), func(h *engine.Harness, ctx context.Context) {
-		sessionID, ok := s.ensureSessionInWorker(h, sid, sourceID, title)
+		sessionID, ok := s.ensureSessionInWorker(h, sid, sourceID, title, opCtx)
 		if !ok {
 			return
 		}
@@ -1944,11 +2461,15 @@ func (s *AppState) RequestHintAsync(level int) {
 			History:        history,
 		})
 		if err != nil {
-			s.postFail("生成提示失败", err)
+			s.postLegacyFail(opCtx, sessionID, "生成提示失败", err)
 			return
 		}
 		traces := h.RecentTraces(50)
 		s.postFinish(func() {
+			if !s.matchesLegacyOpContext(opCtx, sessionID) {
+				s.invalidateStaleLegacyOpResult(sessionID, sourceID, traces)
+				return
+			}
 			if lvl > s.CurrentHintLevel {
 				s.CurrentHintLevel = lvl
 			}
@@ -1984,7 +2505,7 @@ func (s *AppState) buildContextHistory() []hctx.Turn {
 	turns := make([]hctx.Turn, 0, maxContextHistoryTurns)
 	for i := range s.Messages {
 		m := &s.Messages[i]
-		if m.SkipHistory {
+		if m.SkipHistory || m.Study != nil {
 			continue
 		}
 		body := strings.TrimSpace(m.Body)
@@ -2016,6 +2537,11 @@ func (s *AppState) latestActiveQuestion() string {
 			if strings.Contains(m.Body, "已记入盲区清单，后续可一键复测拿「独立掌握」") {
 				return ""
 			}
+			if m.Title == "评分结果" &&
+				!strings.Contains(m.Body, "**得分**：") &&
+				!strings.Contains(m.Body, "补答 1 次") {
+				return ""
+			}
 		case "tutor":
 			if m.Title == "考察题" || m.Title == "专项复测题" || m.Badge == "出题" || m.Badge == "复测" {
 				return strings.TrimSpace(m.Body)
@@ -2023,6 +2549,13 @@ func (s *AppState) latestActiveQuestion() string {
 		}
 	}
 	return ""
+}
+
+func (s *AppState) hasActiveLegacyQuestionInCurrentSession() bool {
+	if s.harness != nil && s.ActiveSession != nil && strings.TrimSpace(s.ActiveSession.ID) != "" {
+		return s.legacySessionStateFromStore(s.ActiveSession.ID).HasActiveLegacy
+	}
+	return len(s.ActiveCheckItems) > 0 || strings.TrimSpace(s.latestActiveQuestion()) != ""
 }
 
 func formatVerdictBody(res pedagogy.AnswerResult) string {
@@ -2100,6 +2633,9 @@ func masteryStatusLabel(status memory.MasteryStatus) string {
 
 // SubmitAnswerAsync 提交作答并执行客观评分与严格掌握状态机。
 func (s *AppState) SubmitAnswerAsync() {
+	if strings.TrimSpace(s.ActiveLegacyKPID) != "" {
+		s.SelectedKPID = strings.TrimSpace(s.ActiveLegacyKPID)
+	}
 	kp, ok := s.SelectedKP()
 	kpID := s.SelectedKPID
 	if !ok && kpID == "" {
@@ -2111,6 +2647,25 @@ func (s *AppState) SubmitAnswerAsync() {
 	isRetry := s.PendingRetry
 	passedSeqs := append([]int(nil), s.RetryPassedSeqs...)
 	checkItems := append([]pedagogy.QuestionCheckItem(nil), s.ActiveCheckItems...)
+	hintLevel := s.CurrentHintLevel
+	sid := ""
+	if s.ActiveSession != nil {
+		sid = s.ActiveSession.ID
+	}
+	if s.harness != nil && strings.TrimSpace(sid) != "" {
+		legacy := s.legacySessionStateFromStore(sid)
+		if legacy.HasActiveLegacy && legacy.KPID != "" && legacy.KPID == kpID {
+			hintLevel = legacy.HintLevel
+			s.CurrentHintLevel = legacy.HintLevel
+			if legacy.PendingRetry && (!isRetry || len(passedSeqs) == 0) {
+				isRetry = true
+				passedSeqs = append([]int(nil), legacy.RetryPassedSeqs...)
+			}
+			if len(checkItems) == 0 && len(legacy.CheckItems) > 0 {
+				checkItems = append([]pedagogy.QuestionCheckItem(nil), legacy.CheckItems...)
+			}
+		}
+	}
 	if answer != "" {
 		userTitle := "我的作答"
 		if isRetry {
@@ -2119,7 +2674,6 @@ func (s *AppState) SubmitAnswerAsync() {
 		s.Messages = append(s.Messages, s.newMessage("user", userTitle, answer, ""))
 		s.AnswerInput = ""
 	}
-	hintLevel := s.CurrentHintLevel
 	sourceID := kp.SourceID
 	title := kp.Title
 	if sourceID == "" {
@@ -2127,12 +2681,9 @@ func (s *AppState) SubmitAnswerAsync() {
 			sourceID = src.ID
 		}
 	}
-	sid := ""
-	if s.ActiveSession != nil {
-		sid = s.ActiveSession.ID
-	}
+	opCtx := s.captureLegacyOpContext(kpID, sourceID)
 	s.launchOp("正在客观评分…", func(h *engine.Harness, ctx context.Context) {
-		sessionID, ok := s.ensureSessionInWorker(h, sid, sourceID, title)
+		sessionID, ok := s.ensureSessionInWorker(h, sid, sourceID, title, opCtx)
 		if !ok {
 			return
 		}
@@ -2147,17 +2698,24 @@ func (s *AppState) SubmitAnswerAsync() {
 			PassedSeqs:    passedSeqs,
 		})
 		if err != nil {
-			s.postFail("提交评分失败", err)
+			s.postLegacyFail(opCtx, sessionID, "提交评分失败", err)
 			return
 		}
 		traces := h.RecentTraces(50)
 		s.postFinish(func() {
+			if !s.matchesLegacyOpContext(opCtx, sessionID) {
+				s.invalidateStaleLegacyOpResult(sessionID, sourceID, traces)
+				return
+			}
 			s.AnswerInput = ""
 			s.PendingRetry = res.CanRetry
 			if res.CanRetry {
 				s.RetryPassedSeqs = append([]int(nil), res.PassedSeqs...)
 			} else {
 				s.RetryPassedSeqs = nil
+				s.ActiveCheckItems = nil
+				s.ActiveLegacyKPID = ""
+				s.CurrentHintLevel = 0
 			}
 			body := formatVerdictBody(res)
 			s.Messages = append(s.Messages, s.newMessage(
@@ -2183,6 +2741,9 @@ func (s *AppState) SubmitAnswerAsync() {
 
 // GiveUpAsync 放弃当前考点并生成参考解析，同时记入盲区。
 func (s *AppState) GiveUpAsync() {
+	if strings.TrimSpace(s.ActiveLegacyKPID) != "" {
+		s.SelectedKPID = strings.TrimSpace(s.ActiveLegacyKPID)
+	}
 	kp, ok := s.SelectedKP()
 	kpID := s.SelectedKPID
 	if !ok && kpID == "" {
@@ -2203,18 +2764,25 @@ func (s *AppState) GiveUpAsync() {
 	s.PendingRetry = false
 	s.RetryPassedSeqs = nil
 	s.ActiveCheckItems = nil
+	s.ActiveLegacyKPID = ""
+	s.CurrentHintLevel = 0
+	opCtx := s.captureLegacyOpContext(kpID, sourceID)
 	s.launchOp("正在生成参考解析…", func(h *engine.Harness, ctx context.Context) {
-		sessionID, ok := s.ensureSessionInWorker(h, sid, sourceID, title)
+		sessionID, ok := s.ensureSessionInWorker(h, sid, sourceID, title, opCtx)
 		if !ok {
 			return
 		}
 		res, err := h.GiveUp(ctx, sessionID, kpID)
 		if err != nil {
-			s.postFail("放弃并生成解析失败", err)
+			s.postLegacyFail(opCtx, sessionID, "放弃并生成解析失败", err)
 			return
 		}
 		traces := h.RecentTraces(50)
 		s.postFinish(func() {
+			if !s.matchesLegacyOpContext(opCtx, sessionID) {
+				s.invalidateStaleLegacyOpResult(sessionID, sourceID, traces)
+				return
+			}
 			s.AnswerInput = ""
 			s.Messages = append(s.Messages, s.newMessage("verdict", "参考解析", res.Explanation, "已放弃"))
 			s.Traces = traces
@@ -2227,6 +2795,9 @@ func (s *AppState) GiveUpAsync() {
 
 // FreeAskAsync 对原文选中片段（可选）进行自由追问，支持无片段直接提问与联网查证。
 func (s *AppState) FreeAskAsync() {
+	if s.activeChat != nil || s.harness == nil {
+		return
+	}
 	question := strings.TrimSpace(s.FreeAskQuestion)
 	if question == "" {
 		s.ErrorBanner = "请输入自由追问问题"
@@ -2237,49 +2808,53 @@ func (s *AppState) FreeAskAsync() {
 		excerpt = strings.TrimSpace(s.FreeAskExcerpt)
 	}
 	sourceID := s.SelectedSourceID
-	sid := ""
-	if s.ActiveSession != nil {
-		sid = s.ActiveSession.ID
+	// Establish the local session before the first interruptible request.
+	// A quick interruption must reuse it instead of creating a second one.
+	if sourceID != "" && (s.ActiveSession == nil || s.ActiveSession.ID == "") {
+		session, err := s.harness.StartStudySession(sourceID, "自由追问")
+		if err != nil {
+			s.ErrorBanner = "创建学习会话失败：" + err.Error()
+			return
+		}
+		s.ActiveSession = &session
 	}
+	chatReq := &chatRequest{snap: s.captureTutorContext()}
 	s.FreeAskExcerpt = excerpt
 	history := s.buildContextHistory()
-	enableWeb := s.EnableWebSearch
+	query, unavailable := s.searchPlan(question)
 	activeQ := s.latestActiveQuestion()
 	s.Messages = append(s.Messages, s.newMessage("user", "自由追问", question, ""))
 	userIdx := len(s.Messages) - 1
 	s.FreeAskQuestion = ""
 	s.StreamingText = ""
-	s.launchOp("正在自由追问…", func(h *engine.Harness, ctx context.Context) {
-		sessionID := sid
-		if sessionID == "" && sourceID != "" {
-			var ok bool
-			sessionID, ok = s.ensureSessionInWorker(h, "", sourceID, "自由追问")
-			if !ok {
-				return
-			}
-		}
+	s.launchChatOp("正在回答…", chatReq, func(h *engine.Harness, ctx context.Context) {
 		res, err := h.FreeAsk(ctx, pedagogy.FreeAskRequest{
-			SessionID:       sessionID,
+			SessionID:       chatReq.snap.SessionID,
 			SourceID:        sourceID,
 			Excerpt:         excerpt,
 			Question:        question,
 			History:         history,
-			EnableWebSearch: enableWeb,
-			ActiveQuestion:  activeQ,
-			OnChunk: func(chunk llm.StreamChunk) error {
-				if chunk.Delta != "" {
-					delta := chunk.Delta
-					s.postUI(func() { s.StreamingText += delta })
-				}
-				return nil
-			},
+			EnableWebSearch: query != "", SearchQuery: query, SearchUnavailable: unavailable,
+			ActiveQuestion: activeQ,
+			OnChunk:        s.studyStream(ctx, chatReq),
 		})
+		if ctx.Err() != nil {
+			s.postChatFinish(chatReq, nil)
+			return
+		}
 		if err != nil {
-			s.postFail("自由追问失败", err)
+			s.postChatFinish(chatReq, func() {
+				if s.FreeAskQuestion == "" {
+					s.FreeAskQuestion = question
+				}
+				msg := "自由追问失败：" + err.Error()
+				s.ErrorBanner = msg
+				s.Messages = append(s.Messages, s.newMessage("error", "操作失败", msg, "错误"))
+			})
 			return
 		}
 		traces := h.RecentTraces(50)
-		s.postFinish(func() {
+		s.postChatFinish(chatReq, func() {
 			s.StreamingText = ""
 			body := formatFreeAskBody(res.Reply, res.Citations, res.OffTopic)
 			badge := ""
@@ -2293,8 +2868,6 @@ func (s *AppState) FreeAskAsync() {
 			if res.OffTopic {
 				s.Messages[len(s.Messages)-1].SkipHistory = true
 			}
-			s.FreeAskQuestion = ""
-			s.FreeAskExcerpt = excerpt
 			s.Traces = traces
 			s.saveCurrentSessionMessages()
 			switch {
@@ -2336,11 +2909,12 @@ func (s *AppState) SaveFreeAskWeaknessAsync() {
 	if s.ActiveSession != nil {
 		sid = s.ActiveSession.ID
 	}
+	opEpoch := s.tutorEpoch
 	s.launchOp("正在收进盲区…", func(h *engine.Harness, ctx context.Context) {
 		sessionID := sid
 		if sessionID == "" && sourceID != "" {
 			var ok bool
-			sessionID, ok = s.ensureSessionInWorker(h, "", sourceID, "自由追问")
+			sessionID, ok = s.ensureSessionInWorker(h, "", sourceID, "自由追问", legacyOpContext{SourceID: sourceID, Epoch: opEpoch})
 			if !ok {
 				return
 			}
@@ -2416,7 +2990,9 @@ func (s *AppState) AddManualKP(title, summary, locator string) {
 	}
 	s.reloadKPsForSourceInternal(src.ID)
 	s.SelectedKPID = kp.ID
-	s.CurrentHintLevel = 0
+	if strings.TrimSpace(s.ActiveLegacyKPID) == "" {
+		s.CurrentHintLevel = 0
+	}
 	s.ShowAddKP = false
 	s.NewKPTitle = ""
 	s.NewKPSummary = ""
@@ -2525,6 +3101,7 @@ func (s *AppState) DeleteSource(sourceID string) {
 			s.KnowledgePoints = nil
 			s.Messages = nil
 			s.ActiveCheckItems = nil
+			s.ActiveLegacyKPID = ""
 			s.SourceSessions = nil
 			s.ActiveSession = nil
 			s.PDFFileAvailable = false
@@ -2551,6 +3128,10 @@ func (s *AppState) DeleteSource(sourceID string) {
 	s.searchQuickRefInternal()
 	s.ErrorBanner = ""
 	s.StatusBanner = "已删除资料"
+	s.rebuildCourseMemory()
+	if s.ActiveTab == tabLibrary || s.ActiveTab == tabReview {
+		s.loadDesk()
+	}
 }
 
 // DeleteKnowledgePoint 删除指定考点并刷新当前资料的考点列表与相关状态。
@@ -2576,6 +3157,7 @@ func (s *AppState) DeleteKnowledgePoint(kpID string) {
 	s.PendingRetry = false
 	s.RetryPassedSeqs = nil
 	s.ActiveCheckItems = nil
+	s.ActiveLegacyKPID = ""
 	if kp, ok := findKP(s.KnowledgePoints, s.SelectedKPID); ok {
 		s.scrollToChunk(kp.ChunkID)
 	}
@@ -2594,91 +3176,7 @@ func (s *AppState) RefreshWeaknesses() {
 
 // StartWeaknessRetestAsync 为指定盲区单开专项复测并自动出题。
 func (s *AppState) StartWeaknessRetestAsync(weaknessID string) {
-	weaknessID = strings.TrimSpace(weaknessID)
-	if weaknessID == "" {
-		s.ErrorBanner = "盲区 ID 不能为空"
-		return
-	}
-	s.PendingRetry = false
-	s.RetryPassedSeqs = nil
-	s.ActiveCheckItems = nil
-	s.launchOp("正在开启专项复测…", func(h *engine.Harness, ctx context.Context) {
-		sess, err := h.StartWeaknessRetest(ctx, weaknessID)
-		if err != nil {
-			s.postFail("开启专项复测失败", err)
-			return
-		}
-		sourceID := sess.SourceID
-		kpID := sess.TargetKPID
-		sources, _ := h.ListSources("")
-		source, _ := h.Store().GetSource(sourceID)
-		if src, ok := findSource(sources, sourceID); ok {
-			source = src
-		}
-		chunks, _ := h.ListChunks(sourceID)
-		kps, _ := h.ListKnowledgePoints(memory.KPFilter{SourceID: sourceID})
-
-		sc := sess
-		s.postUI(func() {
-			s.ActiveTab = TabWorkbench
-			s.Sources = sources
-			s.SelectedSourceID = sourceID
-			s.Chunks = chunks
-			s.KnowledgePoints = kps
-			s.ActiveSession = &sc
-			s.SelectedKPID = kpID
-			s.CurrentHintLevel = 0
-			s.AnswerInput = ""
-			s.StreamingText = ""
-			s.PendingRetry = false
-			s.RetryPassedSeqs = nil
-			s.ActiveCheckItems = nil
-			s.FreeAskExcerpt = ""
-			s.FreeAskQuestion = ""
-			s.rebuildSourceEditor(source, chunks, s.sourceImages[sourceID])
-			if source.SourceType == ingest.TypePDF {
-				s.PDFViewMode = "pdf"
-				s.loadPDFPreview(source, 1)
-			} else {
-				s.PDFFileAvailable = false
-			}
-			if kp, ok := findKP(kps, kpID); ok {
-				s.scrollToChunk(kp.ChunkID)
-				if s.PDFFileAvailable {
-					s.JumpPDFPage(s.pdfPageForKP(kp))
-				}
-			}
-			s.Messages = append(s.Messages, s.newMessage("system", "专项复测",
-				"已开启专项复测："+sess.Title, "复测"))
-			s.StatusBanner = "已开启专项复测，正在生成考察题…"
-		})
-
-		res, err := h.AskQuestion(ctx, pedagogy.AskQuestionRequest{
-			SessionID: sess.ID,
-			KPID:      kpID,
-			OnChunk: func(chunk llm.StreamChunk) error {
-				if chunk.Delta != "" {
-					delta := chunk.Delta
-					s.postUI(func() { s.StreamingText += delta })
-				}
-				return nil
-			},
-		})
-		if err != nil {
-			s.postFail("生成复测题失败", err)
-			return
-		}
-		traces := h.RecentTraces(50)
-		s.postFinish(func() {
-			s.StreamingText = ""
-			s.ActiveCheckItems = append([]pedagogy.QuestionCheckItem(nil), res.CheckItems...)
-			s.PendingRetry = false
-			s.RetryPassedSeqs = nil
-			s.Messages = append(s.Messages, s.newMessage("tutor", "专项复测题", res.Question, "复测"))
-			s.Traces = traces
-			s.StatusBanner = "专项复测已就绪：请在不看提示的情况下独立作答。"
-		})
-	})
+	s.startWeaknessRetestAsync(weaknessID)
 }
 
 // ---------- 速查中心 ----------
@@ -3395,9 +3893,18 @@ func (s *AppState) ReloadAgentSpecDraft() {
 // ---------- 视图辅助 ----------
 
 // KPProgress 统计当前资料下已掌握、盲区、未测试与总数。
+// PDF 资料会自动过滤封面页与目录页，避免污染默认掌握分母。
 func (s *AppState) KPProgress() (mastered, weakness, untested, total int) {
-	total = len(s.KnowledgePoints)
+	var frontChunks map[string]bool
+	src, hasSrc := s.SelectedSource()
+	if hasSrc && src.SourceType == "pdf" {
+		frontChunks = s.pdfFrontMatterChunkIDs(src.ID)
+	}
 	for _, kp := range s.KnowledgePoints {
+		if hasSrc && s.isPDFFrontMatterKP(src, kp, frontChunks) {
+			continue
+		}
+		total++
 		switch kp.Status {
 		case memory.StatusMastered, memory.StatusManualMastered:
 			mastered++

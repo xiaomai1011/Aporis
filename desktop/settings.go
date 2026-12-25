@@ -156,7 +156,10 @@ func (s *AppState) settingsModelSection(c *ui.Context, t *ui.Theme) {
 			} else {
 				ui.Text(c, "仅纯文本").FontSize(13).Bold().TextColor(t.Warning)
 			}
-			ui.Text(c, "（按已生效的供应商配置计算，保存设置后刷新）").FontSize(12).TextColor(t.TextMuted)
+			ui.Text(c, "（按已生效的供应商配置计算，保存设置后刷新）").FontSize(12).TextColor(t.TextMuted).Grow(1)
+			if ui.PrimaryButton(c, "保存并生效设置").Clicked() {
+				s.SaveSettings()
+			}
 		})
 	})
 }
@@ -195,41 +198,73 @@ func settingsProviderModeHint(mode string) string {
 	case "ollama":
 		return "本地 Ollama：默认地址 " + defaultOllamaBaseURL + "，通常无需 API Key。"
 	default:
-		return "离线 Mock 演示：无需联网与 API Key，即可跑通导入、出题、护栏与评分全流程。"
+		return "离线 Mock 演示：全程离线、停用外部搜索，回复为本地固定示例；接入真实授课模型后可针对课件完整答疑。"
 	}
 }
 
 // ---------- 区块 2：联网查证（防幻觉） ----------
 
 func (s *AppState) settingsGroundingSection(c *ui.Context, t *ui.Theme) {
+	mode := strings.TrimSpace(s.Cfg.ProviderMode)
+	isMock := mode == "" || mode == "mock"
+
 	settingsSectionHeader(c, t,
 		"联网查证（防幻觉）",
-		"自由追问时先联网核实事实再作答；默认使用免费公开源，可选填搜索 Key 提升质量。",
+		"课件足够时优先使用原文。需要时可以请老师联网查证。",
 		nil)
 
 	settingsCard(c, t, func() {
+		if isMock {
+			savedSummary := "已关闭"
+			if s.Cfg.WebSearchEnabled && strings.ToLower(strings.TrimSpace(s.Cfg.WebSearchProvider)) != "off" {
+				savedSummary = "已开启 · " + settingsWebSearchProviderLabel(s.Cfg.WebSearchProvider)
+			}
+			ui.Column(c).FillWidth().Padding(12).Gap(4).Radius(t.Radius).
+				Background(t.Warning.Alpha(0.10)).Border(1, t.Warning.Alpha(0.35)).Children(func() {
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+					wbPill(c, "演示时已停用", t.Warning)
+					ui.Text(c, "本地演示模式不会发起外部搜索").FontSize(13).Bold().TextColor(t.Text)
+				})
+				ui.Text(c, "当前为本地演示模式，外部搜索已停用。下方保留你为真实模式配置的联网设置（"+savedSummary+"），切换到真实授课模型后自动恢复生效。").
+					FontSize(12).TextColor(t.TextMuted)
+			})
+		}
+
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
 			ui.Column(c).Grow(1).Gap(4).Children(func() {
-				ui.Text(c, "自由追问默认启用联网查证").FontSize(14).Bold()
-				ui.Text(c, "开启后，自由追问与理论精讲会先检索再回答，并标注核实来源。").FontSize(12).TextColor(t.TextMuted)
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "允许联网查证").FontSize(14).Bold()
+					if isMock {
+						wbPill(c, "演示模式停用", t.Warning)
+					}
+				})
+				desc := "开启后，要求外部查证或询问最新信息时可将问题发给搜索服务。"
+				if isMock {
+					desc = "本地演示模式下不发起外网检索；此处展示的开关仅用于保留真实模式的原设置。"
+				}
+				ui.Text(c, desc).FontSize(12).TextColor(t.TextMuted)
 			})
-			ui.Switch(c, &s.Cfg.WebSearchEnabled).Label("自由追问默认启用联网查证")
+			ui.Switch(c, &s.Cfg.WebSearchEnabled).Label("允许联网查证").Disabled(isMock)
 		})
 
 		ui.Divider(c)
 
+		providerDesc := "auto 模式下有搜索 Key 时优先 Tavily，无 Key 时自动使用免费的 Wikipedia / DuckDuckGo 核实事实"
+		if isMock {
+			providerDesc = "演示模式下已停用外部搜索，原有搜索源配置已保留，切回真实模型后可修改并生效。"
+		}
 		ui.Field(c, "搜索源", func() {
-			settingsRadioGroup(c, s.Cfg.WebSearchProvider, []settingsRadioOption{
+			settingsRadioGroupDisabled(c, s.Cfg.WebSearchProvider, []settingsRadioOption{
 				{"自动 auto（默认）", "auto"},
 				{"维基百科", "wikipedia"},
 				{"DuckDuckGo", "duckduckgo"},
 				{"Tavily", "tavily"},
 				{"博查", "bocha"},
 				{"关闭", "off"},
-			}, func(v string) {
+			}, isMock, func(v string) {
 				s.Cfg.WebSearchProvider = v
 			})
-		}).Description("auto 模式下有搜索 Key 时优先 Tavily，无 Key 时自动使用免费的 Wikipedia / DuckDuckGo 核实事实")
+		}).Description(providerDesc)
 
 		ui.Divider(c)
 
@@ -371,10 +406,21 @@ type settingsRadioOption struct {
 
 // settingsRadioGroup 渲染一组单选按钮：当前项以主按钮高亮，点击其余项写入配置。
 func settingsRadioGroup(c *ui.Context, current string, options []settingsRadioOption, apply func(value string)) {
+	settingsRadioGroupDisabled(c, current, options, false, apply)
+}
+
+// settingsRadioGroupDisabled 支持在只读状态下保留当前选项高亮但不触发修改。
+func settingsRadioGroupDisabled(c *ui.Context, current string, options []settingsRadioOption, disabled bool, apply func(value string)) {
 	cur := strings.ToLower(strings.TrimSpace(current))
 	ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
 		for _, opt := range options {
-			settingsChoiceButton(c, opt.Label, opt.Value, cur, apply)
+			if strings.TrimSpace(cur) == opt.Value {
+				ui.PrimaryButton(c, opt.Label).Disabled(disabled)
+				continue
+			}
+			if ui.Button(c, opt.Label).Disabled(disabled).Clicked() && !disabled {
+				apply(opt.Value)
+			}
 		}
 	})
 }

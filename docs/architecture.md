@@ -1,81 +1,53 @@
 # 架构与目录说明
 
-Aporis（仓库名 `Aporis`）采用「纯 Go 核心 + MyGo Native UI 桌面壳 + 规则包/能力插件」的分层结构。所有学习资料、记忆记录与笔记默认留在本机，不依赖外部服务即可运行。
+桌面端和命令行共用纯 Go 内核。截至 2026-12-25（RC3），学习工作台以自由对话为默认入口，按会话、目标和活动状态分流普通学习、练习/整卷活动与遗留传统问答入口。单次流式拆笔记、事件溯源学习笔记、同课程多资料归组与词面召回（`CourseDigest`）、本地分段归档缓存（`study_archive_cache`）、受限 Starlark 独立进程沙箱、内置 UCI Wine 与本地计算工具均已落地；统一 Agent 结构化调度层（M4）与按模型剩余窗口动态触发的语义压缩仍在演进规划中。产品要求见[产品方案](product.md)，实测账本见[验收清单](tutor_acceptance.md)。
 
-## 目录结构
+## 从一次学习操作找到代码
 
-```text
-.
-├── agent.md                      # 默认 Agent 行为规范（原文依据、核实、防泄题、客观评估）
-├── core/                         # 纯 Go 核心业务包（零 CGO）
-│   ├── engine/                   # 元信息、agent.md 加载与 Harness 顶层门面
-│   ├── context/                  # 会话上下文装配与 token 预算
-│   ├── ingest/                   # 资料导入、格式解析与切块
-│   ├── knowledge/                # 考点/Rubric/速查卡抽取与落库
-│   ├── pedagogy/                 # 出题、提示、评分、掌握状态机与自由追问
-│   ├── guardrail/                # 双层防泄题护栏、Rubric 裁决与题目质量门禁
-│   ├── grounding/                # 联网查证提供方与降级封装
-│   ├── memory/                   # SQLite/FTS5 记忆库与本地 Markdown 同步
-│   ├── llm/                      # 模型提供方接口、OpenAI 兼容客户端与 Mock
-│   └── plugin/                   # 规则包与外部能力插件（stdio JSON-RPC 2.0）
-├── desktop/                      # MyGo Native UI 桌面客户端
-├── cmd/harness-cli/              # 命令行自检、离线演示与量化评测入口
-├── plugins/                      # 官方内置能力插件（独立 Go 模块）
-├── docs/                         # 设计与协议文档
-└── bin/                          # 本地编译产物（不入库）
-```
-
-## core/ 十个子模块
-
-| 子模块 | 关键文件 | 职责 |
+| 模块 | 主要文件或接口 | 职责 |
 | --- | --- | --- |
-| `core/engine` | `meta.go`、`harness.go` | 导出 `BrandName` / `AppName` / `AppVersion`；`LoadAgentSpec` 读取校验 UTF-8 `agent.md` 并支持原子保存；`Harness` 统一装配导入、抽取、教学编排、速查检索与请求级透视（保留最近 50 条）。 |
-| `core/context` | `types.go`、`assembler.go` | 按预算装配系统规范、风格指令、原文切片、相关盲区、历史轮次与当前输入；默认总预算 6000 tokens，按分区统计纳入/丢弃/截断并压缩历史摘要。 |
-| `core/ingest` | `ingest.go`、`text.go`、`pdf.go`、`docx.go`、`image.go` | 按扩展名分派 Markdown、纯文本、源码、文字型 PDF、`.docx`；按图像魔数识别 PNG/JPEG/GIF/WebP 与剪贴板截图；保留标题面包屑、行号与页码，并输出导入警告。 |
-| `core/knowledge` | `extractor.go`、`types.go` | 调用模型从资料切片抽取学科、考点、隐藏 Rubric（默认每考点 2–4 条）与速查卡；校验定位与条目数量，缺漏时回退生成保底 Rubric；支持为速查卡按需联网查证并追加网页引用，支持写入记忆库。 |
-| `core/pedagogy` | `state.go`、`tutor.go`、`types.go` | 实现 `AskQuestion`（1 对 1 原子评分键与题目护栏重写）、`RequestHint`（L1–L3 分级提示 + 护栏重写/兜底）、`SubmitAnswer`（Rubric 客观评分、单次补答与已过项合并）、`GiveUp`、`FreeAsk`、盲区复测与人工改判。 |
-| `core/guardrail` | `leak.go`、`rubric.go`、`question.go`、`types.go` | 第一层确定性防泄题（代码块、结论句式、重合度、长度）；第二层可选模型语义复查；`EvaluateRubric` 防放水裁决（必答项否决、`not_asked` fail-closed）；`ValidateQuestion` 8 条题目质量规则。 |
-| `core/grounding` | `grounder.go`、`providers.go`、`types.go` | 查询清洗与截断；内置 Wikipedia、DuckDuckGo、Tavily、Bocha 检索实现及自动降级链；将网络错误与超时转为警告，生成可追溯引用与参考上下文。 |
-| `core/memory` | `schema.go`、`store.go`、`markdown.go`、`types.go` | 基于 `modernc.org/sqlite` 的本地记忆库：sources/chunks/knowledge_points/rubric_items/sessions/weaknesses/quickref_cards/quickref_fts/events；同步按学科分类的盲区 Markdown（支持规则包自定义 `text/template` 模板）与 Obsidian 兼容速查卡 Markdown。 |
-| `core/llm` | `types.go`、`openai.go`、`mock.go` | 统一文本/多模态消息契约、流式回调与 JSON 模式；OpenAI 兼容客户端支持 OpenAI 与本地 Ollama、模型列表拉取、SSE 与错误诊断；提供可注入 Mock Provider。 |
-| `core/plugin` | `rules.go`、`manifest.go`、`registry.go`、`rpc_host.go`、`proc_*.go` | 教学风格规则包解析/序列化/护栏配置转换；外部能力插件清单发现与校验、信任启用门禁、受控 stdio JSON-RPC 2.0 调用宿主（ping / sync_memory / export / search）。 |
+| [`core/engine`](../core/engine/) | `ImportBytes`、`LoadAgentSpec`、`tutor_facade.go` | 连接服务，载入 UTF-8 教学规范，管理版本信息与最近 50 条透视记录。 |
+| [`core/ingest`](../core/ingest/) | `ingest.go`、`pdf.go`、`pdf_unicode.go`、`docx.go`、`image.go` | 解析资料与切块，保留标题路径、页码、行号、字符清洗和导入警告。 |
+| [`core/knowledge`](../core/knowledge/) | `extractor.go`、`targets.go` | 提取考点、评分细则与速查卡，建立章节大纲，按需展开学习目标并处理资料修订。 |
+| [`core/context`](../core/context/) | `assembler.go` | 按预算装配规则、原文、盲区和历史，记录裁剪与压缩情况。默认总预算为 6,000 tokens。 |
+| [`core/pedagogy`](../core/pedagogy/) | `tutor_modes.go`、`study_stream.go`、`study_plan.go`、`study_dispatch.go`、`wine_experiment.go`、`study_experiment.go`、`learning_tools.go`、`activity.go`、`exam.go`、`m3_longterm.go` | 编排自由学习流式讲解与拆笔记、本地工具/实验路由（UCI Wine、4 样本演示、四则/距离/统计、Starlark「运行并解释」）、单题、整卷、推荐与申诉。`tutor.go` 保留遗留传统问答入口。 |
+| [`core/experiment`](../core/experiment/) | `vm.go`、`runner.go`、`runner_windows.go` | 受限 Starlark 教学解释器与 OS 隔离子进程（`--aporis-evaluate-starlark`），限制代码长度、步数、输出、3 秒超时及 Windows Job Object（160 MiB、单进程）。 |
+| [`core/guardrail`](../core/guardrail/) | `leak.go`、`question.go`、`rubric.go`、`objective.go`、`revision.go` | 执行防泄题、题面质检、有限客观校验和评分。详见[护栏与评测](guardrail_and_eval.md)。 |
+| [`core/grounding`](../core/grounding/) | `grounder.go`、`providers.go`、`verifier.go`、`public_query.go` | 调度 Wikipedia、DuckDuckGo、Tavily、Bocha 或搜索插件，读取正文并核对依据；`public_query.go` 执行公开查询脱敏与拒绝判定。 |
+| [`core/memory`](../core/memory/) | `schema.go`、`store.go`、`tutor_store.go`、`study.go`、`notebook.go`、`course_digest.go`、`archive_cache.go`、`markdown.go` | 数据迁移、事务、`study_turn` 与可编辑事件溯源笔记、同课词面索引、派生摘要缓存和 Markdown 同步。 |
+| [`core/llm`](../core/llm/) | `openai.go`、`mock.go` | 统一文本、多模态、流式回调与 JSON 模式，适配 OpenAI 兼容服务、Ollama 和 Mock。 |
+| [`core/plugin`](../core/plugin/) | `rules.go`、`manifest.go`、`registry.go`、`rpc_host.go` | 应用规则包，发现、校验和调用[外部插件](plugin_protocol.md)。 |
+
+[`cmd/harness-cli`](../cmd/harness-cli/) 提供 `--version`、`doctor`、`demo --mock` 以及[两套评测命令](guardrail_and_eval.md)。`doctor` 检查 Go、内存 SQLite 和 `agent.md`，桌面配置兼容性需通过桌面启动测试验证。
 
 ## desktop/ 桌面端结构
 
-桌面端由 MyGo Native UI 驱动，单进程运行，五大板块为：学习工作台、盲区中心、知识点速查、插件与自定义、设置与 `agent.md`。
+桌面端由 MyGo Native UI 驱动，单进程主窗口（实验代码执行由自身子进程 `--aporis-evaluate-starlark` 隔离）。左栏主导航为「继续学习」「知识库」「复习」与「我的课程」树，底栏提供「扩展」「明暗主题」「设置」入口（盲区中心与知识点速查视图保留供兼容与组卷入口跳转）。
 
 | 文件 | 职责 |
 | --- | --- |
-| `main.go` | 应用入口、单实例锁与窗口创建；可折叠左侧栏、资料与考点树、会话切换、板块导航与内容分发。 |
+| `main.go` | 应用入口（优先拦截 `experiment.Worker()`）、单实例锁与窗口创建；可折叠左侧栏、课程/资料/目标树（默认过滤 PDF 封面与目录页）、会话切换、导航与掌握摘要。 |
 | `config.go` | `config.json` 加载/保存与默认值；`SecretStore` 抽象，生产实现通过 MyGo 系统凭据服务读写模型 Key 与联网搜索 Key，配置文件中不含密钥字段。 |
 | `controller.go` | `AppState` 单线程 UI 状态与控制器：后台异步操作排队、Harness 重建、资料导入/删除、考点与盲区操作、会话持久化、规则包管理、插件授权/运行、设置保存与 `agent.md` 编辑。 |
-| `workbench.go` | 学习工作台视图：对话舞台、资料与考点清单联动、作答/自由追问输入坞、分级提示、折叠右侧原课件 PDF/提取文本/Harness 透视面板。 |
-| `weakness.go` | 盲区中心视图：按 Session 归组、学科筛选、活跃/已解决切换、一键单开专项复测。 |
-| `quickref.go` | 知识点速查视图：关键词/学科检索、卡片精读与参考来源展示、Markdown 导出。 |
-| `plugins.go` | 插件与自定义视图：官方与自定义规则包卡片、双层护栏档位与语义复查开关、自定义规则包表单、外部能力插件授权卡片与官方参考目录。 |
-| `settings.go` | 设置与 `agent.md` 视图：模型提供方与 BaseURL/模型选择、联网查证配置、本地笔记目录与数据库路径、行为规范编辑器。 |
-| `theme.go` | Aporis 深浅主题与状态颜色映射。 |
+| `chat_request.go` | 普通对话可单独取消。`Ctrl+Enter` 插话切断旧回调，学习会话用 `study_interrupted` 单独保存被打断的学生原话，只有完整问答才写 `study_turn`。 |
+| `controller_tutor.go` | 学习目标、模式、单题、追问、求助、复测、申诉、成功实验参数继承与进度恢复。 |
+| `study.go`、`study_actions.go`、`study_guide.go`、`study_view.go` | 过滤当前学习记录、PDF 封面/目录识别、输入分发、导入导览、待办条、学习笔记抽屉与继续提问草稿。 |
+| `search_intent.go` | 整轮离线硬守门（`turnRequiresOffline`）与搜索权限/公开查询计划（`searchPlan`）。 |
+| `course.go`、`course_memory.go`、`learning_context.go` | 同课程多资料归组、跨课件切页与引用、后台同课记忆索引与严格上下文/实验隔离装配。 |
+| `study_archive.go` | 长对话本地分段归档、关键词/精确数字检索与可逆原文恢复。 |
+| `learning_desk.go`、`review_plan.go` | 「知识库」与「复习」页、记忆更正/停用/恢复/忘记、提醒优先级排序与「明天再看」延期。 |
+| `demo_experiment_ui.go` | 本地演示身份标识与引导卡、输入框「+」实验草稿菜单、结构化「已本地运行 / 实验未运行」参数与原因摘要卡。 |
+| `controller_exam.go` | 试卷计划、开考、提交、讲评与 Markdown 导出。 |
+| `workbench.go` | 学习工作台视图：对话舞台、默认学习输入框与活动内作答区、分级提示、折叠右侧原课件 PDF/提取文本/笔记抽屉。 |
+| `weakness.go`、`quickref.go`、`plugins.go`、`settings.go` | 盲区、速查/组卷、规则包与外部插件（含实验草稿入口）、模型与 `agent.md` 设置视图。 |
+| `theme.go`、`brand.go` | Aporis 深浅主题、状态颜色映射与多尺寸品牌图标资源。 |
 | `pdf_preview.go` | 内嵌 PDF 预览：仅监听 `127.0.0.1` 随机端口的回环 HTTP 服务，使用随机令牌保护并校验路径与扩展名，支持按页码定位。 |
-| `mock_provider.go` | 桌面端离线可交互 Mock 模型：覆盖抽取、出题、提示重写、评分、自由追问与语义复查流程。 |
-| `*_test.go` | 控制器单测与 headless UI 冒烟测试。 |
+| `mock_provider.go` | 桌面端离线可交互演示模型：覆盖抽取（跳过明显 PDF 封面/目录页）、出题、提示重写、评分、自由追问与语义复查流程。 |
+| `*_test.go` | 控制器、上下文隔离、离线守门、归档缓存与无头离屏 UI 回归测试。 |
 
-## plugins/ 官方插件
+`launchOp → postUI → DrainPending` 将后台结果交回 UI 线程。教学操作用 `captureTutorContext` 和 `matchesTutorContext` 核对上下文，防止旧结果覆盖切换后的会话。`PendingRetry`、`ActiveCheckItems` 等传统问答字段留在桌面控制器，活动作答由内核管理。
 
-每个插件为独立子目录与独立 Go 模块，包含 `plugin.yaml` 与 `main.go`：
-
-- `plugins/powercontext-bridge/`：`kind: memory_sync`，权限 `local_http`，实现 `aporis.ping` 与 `aporis.sync_memory`，将活跃盲区与速查卡同步到本机 PowerContext 服务，不可达时降级写入本地 JSON 快照。
-- `plugins/anki-tsv-exporter/`：`kind: exporter`，权限 `write_notes`，实现 `aporis.ping` 与 `aporis.export`，输出供 Anki 导入的制表符分隔 TSV。
-
-插件目录同时兼容用户本地插件发现：桌面端扫描配置目录下的 `plugins/`、可执行文件同级/上级 `plugins/` 与当前工作目录 `plugins/`。协议细节见 [plugin_protocol.md](plugin_protocol.md)。
-
-## cmd/harness-cli/
-
-命令行入口复用 `core/engine` 与各核心包，提供：
-
-- `--version` / `version`：输出版本号。
-- `doctor`：检查 Go 工具链、`modernc.org/sqlite` 内存库建表读写与 `agent.md` 加载，失败返回非零退出码。
-- `demo [--mock] [--layer2] [--notes-dir <dir>]`：离线端到端演练（导入 → 出题 → 护栏重写 → 盲区 → 专项复测 → 速查检索），可选演练第二层语义护栏。
-- `eval [--mock] [--dataset <path>] [--out <report.md>] [--json-out <report.json>]`：对裸模型基线、第一层护栏与双层护栏三种模式输出指标对比（含提示防泄题、评分防放水、题目质量门禁与考点覆盖率）与逐项用例报告；`--mock=false` 可接入真实 OpenAI 兼容或 Ollama 模型。详见 [guardrail_and_eval.md](guardrail_and_eval.md)。
+启动时 `NewAppState` 先读配置，再装配凭据、模型和数据库。`RefreshAll` 会选中资料并恢复最近的学习会话。若该资料没有学习会话，`selectSourceInternal` 会建立第一条。
 
 ## 数据存储
 
@@ -83,10 +55,85 @@ Aporis（仓库名 `Aporis`）采用「纯 Go 核心 + MyGo Native UI 桌面壳 
 - **表结构**：`sources`、`chunks`、`knowledge_points`、`rubric_items`、`sessions`、`weaknesses`、`quickref_cards`、`events`，删除资料会级联清理切片、知识点、盲区与相关速查卡/会话；`quickref_fts` 使用 FTS5（`unicode61`）支持中英文检索。
 - **本地 Markdown**：配置目录下 `notes/`（可自定义）保存 `weaknesses/<学科>/<会话ID>.md` 会话盲区清单与 `quickref/<学科>/<卡片ID>.md` 速查卡；盲区清单可由规则包 `weakness_note_template` 自定义渲染，模板异常时回退默认格式；文件名经过非法字符与 Windows 保留设备名清洗，写入采用同目录临时文件原子替换。
 
-## 安全边界
+## 隔离边界
 
-- **系统凭据存 Key**：模型 API Key 与联网搜索 API Key 通过 MyGo 系统凭据服务保存，不写入 `config.json`，仓库 `.env` 与密钥文件由 `.gitignore` 排除。
-- **插件默认未信任门禁**：任何外部能力插件发现后初始状态均为 `Trusted=false`、`Enabled=false`，须用户在界面显式信任并启用后才允许拉起子进程；清单校验禁止 `..` 路径穿越，相对命令路径必须落在插件自身目录内。
-- **子进程资源边界**：每次 RPC 调用独立子进程，超时归一化到 1–30 秒（默认 10 秒），stdout 上限 2MB、stderr 上限 4KB，仅读取首行 JSON-RPC 响应。
-- **Windows 隐藏子进程黑框**：`core/plugin/proc_windows.go` 为插件子进程设置 `HideWindow: true`，GUI 宿主调用外部插件时不闪烁控制台窗口。
-- **本机预览隔离**：PDF 内嵌预览仅绑定 `127.0.0.1` 回环地址并附带随机访问令牌，拒绝目录穿越与非法文件。
+内嵌 PDF 服务只监听 `127.0.0.1` 的随机端口，校验令牌、路径与文件扩展名。外部进程的权限、路径、超时和输出限制见[插件协议](plugin_protocol.md)，运行样例见[插件目录](../plugins/README.md)。
+
+## 教学活动与存储迁移
+
+### 统一活动与证据模型
+
+单题练习与整卷共用同一套执行模型，不另建第二套试卷、盲区、提示或记忆系统：
+
+```text
+Session → Activity → ActivityItem → Attempt → TargetEvidence
+```
+
+- `Session` 继续代表一段学习经历；一次会话可包含听讲、追问、多次练习、一张小测与讲评。
+- `Activity` 统一表示一次练习、摸底、专项复习或正式模拟卷；`ActivityItem` 表示一个冻结题位；`Attempt` 保存首答、补答与订正；`TargetEvidence` 记录逐目标能力证据。
+
+[迁移入口](../core/memory/schema.go) 按 `schema_migrations` 的版本顺序执行。v1 保留上文的基础表，v2 增加以下五张表。
+
+| v2 表 | 核心职责 |
+| --- | --- |
+| `learning_targets` | 将知识点拆为可单独验证的动作级目标，保存条件、原文引用、语义版本与状态 |
+| `activities` | 保存活动类型、范围、计划、揭晓与求助策略、生命周期、计时、revision 与提交键 |
+| `activity_items` | 保存题位顺序、原题/变题/新题来源、冻结题面与评分快照、变题意图、草稿与复测绑定 |
+| `attempts` | 保存首答、补答、订正的完整回答历史、操作键、评分状态与当前有效评分事件 |
+| `target_evidence` | 将有效评分与具体目标、任务类型、帮助情况、独立程度和观察时间关联 |
+
+v3 增加 `error_hypotheses`、`help_events`、`grade_appeals` 与 `grounding_records`，分别存储错因假设、求助、申诉和核实记录。旧记录中缺失的证据保留为未知。
+
+### 六条核心不变量
+
+1. **题目快照冻结：** 题目发布后，题面、公开要求、评分项、分值与来源快照不可被普通更新修改；草稿使用独立版本与更新入口。
+2. **提交幂等与可恢复评分：** 同一操作键与相同内容返回原结果，同键不同内容拒绝；每轮次只有一个有效提交。整卷交卷先冻结答案，模型超时后可恢复评分，不重复创建作答。
+3. **业务写入同事务：** 评分版本、目标证据、盲区更新、活动状态在同一 SQLite 事务完成；模型调用在事务外，Markdown 在提交成功后同步并可重试。
+4. **逐项条件关闭盲区：** 只关闭同时匹配盲区 ID、目标与语义版本、有效复测绑定、题目覆盖和独立通过证据的具体项，不再按知识点批量关闭。
+5. **语义版本与状态 revision 分离：** 只有目标、条件或适用评分依据实质变化才改变语义版本；普通作答或资料元信息更新不能让有效复测绑定无故过期。
+6. **人工标记与客观成绩分离：** 人工掌握/归档不改写历史分数，不伪造独立证据，也不直接关闭客观盲区。
+
+### 教学模式、活动生命周期与求助状态分离
+
+显式区分四种教学模式：`explain / practice / assessment / review`。模式决定默认教学行为，但不替代以下独立状态：
+
+- **活动生命周期：** `planning / active / submitted / graded / closed`。
+- **揭晓策略：** 活动级 `immediate / after_submit`，以及逐题 `hidden / hinted / revealed`。
+- **求助策略与暴露：** 活动规则单独定义；实际帮助按 `requested → authorized → displayed` 记录，只有相关内容实际展示才影响该题独立性。
+- **追问**　活动内用 `FollowUpAsk` 处理求助范围和揭晓约束。独立的传统对话入口为 `FreeAsk`。
+
+这样学生在摸底中切换到讲解不会绕过整卷防泄题，普通练习中明确要求完整讲解也不会被单步反问策略卡住。
+
+### 长教材按章展开
+
+- 导入时，`BuildSourceOutline` 根据解析结果建立章节大纲、原题候选索引和粗粒度目标，保留页码与切片定位，区分待展开和解析不可靠的内容。
+- 学习或组卷时，`ExpandChapterTargets` 对选中的章节提取可单独检验的目标，补齐条件、易混点、短例、原题与评分依据，并缓存展开结果。用户选择具体内容时，应能进入相应章节学习。
+
+覆盖统计必须区分已选目标、本次计划、实际作答、可判定与未测；未展开不等于未掌握，解析失败不能计入学生漏答。
+
+## 学习记录与实验边界
+
+[学习事件](../core/memory/study.go)用 `AppendStudyTurn` 把学生原话、引用、老师回复、可选笔记和实验输出（`Experiment`）存为同一条 `study_turn`。落库时验证会话所属资料与目标语义版本。[流式拆笔记](../core/pedagogy/study_stream.go)与[笔记提取](../core/pedagogy/study.go)在单次模型调用内分离正文与可选笔记，分别校验学生尝试、老师讲解和留到下次的原文片段。提醒开关另存 `study_review`，笔记更正/停用/恢复/忘记通过[事件溯源](../core/memory/notebook.go)独立落库，不改写原始发言。这些记录没有正式得分含义。
+
+[桌面学习逻辑](../desktop/study.go)与[上下文装配](../desktop/learning_context.go)按当前目标及语义版本装配最近对话（滚动窗口 `maxContextHistoryTurns = 12`），跳过无关追问与已停用/忘记记录；超出滚动窗口的较早消息由[本地归档](../desktop/study_archive.go)分段摘录并缓存到 SQLite 派生表 `study_archive_cache`，支持按需关键词/精确数字检索与可逆原文恢复（当前仍由固定消息窗口触发，尚未升级为按模型实际剩余 token 水位动态触发的语义摘要）。整轮离线指令由 `desktop/search_intent.go` 在一切远程调用前硬阻断并保留草稿；本地实验的成功结果（`已本地...`）与未运行说明（`未运行...`）均写入 `StudyTurn.Experiment` 供 UI 卡片展示，但参数续跑继承（`previousStudyExperiment`）与历史实验参考严格只读取当前会话当前目标的成功记录，与拒跑记录隔离。
+
+## 首批实现与改造前对照
+
+导入时在原抽取请求中附带可选的简短导览。`desktop/study_guide.go` 依据已提取标题和原文定位起点，缺少导览时复用本地内容。`desktop/study_actions.go` 处理发送、练习和恢复。`desktop/search_intent.go` 负责全局搜索许可和本轮是否需要检索。PDF 预览在打开课件时创建。下表保留改造前的入口与旧行为，当前结果见[首批实测记录](tutor_acceptance.md#首批实测记录)。
+
+以下是可行的接入点，允许采用经验证的等价实现。若代码已变，先跟踪实际调用。
+
+| 验收 | 从哪里改起 | 要保护的行为 |
+| --- | --- | --- |
+| S1、S8 | [导入完成](../desktop/controller.go)的 `finishImportInWorker` 目前创建会话、选首个考点并发统计消息。沿用[大纲](../core/knowledge/targets.go)、可读切片和来源定位，构造简短导览。 | 按资料版本和会话去重，导览与学生发言分开。优先用已有提取结果。异步补全时复核会话、资料版本和当前意图，防止迟到的导览覆盖第一问。 |
+| S2、S6、S7 | [工作台](../desktop/workbench.go)的 `wbStageHeader`、`wbChatEmpty`、`wbComposer`，以及[学习栏](../desktop/study_view.go)的 `wbStudyBar`。课件按需展开，无活动时默认对话。 | 发送按钮与键盘走同一判断。无活动时优先走学习追问，没有可用目标也能直接问。明确出题意图复用单题或试卷流程，意图含混时保留对话。活动期间核对草稿、揭晓策略及求助归属。 |
+| S3–S5 | [目标与追问](../desktop/controller_tutor.go)的 `SelectTarget`、`newFollowUpRequest`、`FollowUpTutorAsync` 和现有学习事件。 | 将浏览位置与未完成问题分开。返回时按原会话、来源、目标版本和事件 ID 找回问题。允许同一课程按需取回相关记录，保持独立会话隔离。避免把整段历史或评分键直接拼入提示。 |
+| S2、S8 | [导入检索](../core/knowledge/extractor.go)、[教学检索](../core/pedagogy/tutor_modes.go)和[传统追问](../core/pedagogy/tutor.go)各有调用路径。 | 将全局联网许可与本次是否需要检索分开。普通导入和课件足够的问题都应能零外部搜索。后期再接完整 Agent 调度。 |
+
+下列旧测试需要随交互更新，保留对照用例。
+
+- [TestHeadlessImportShowsTeachingEntriesDirectly](../desktop/headless_smoke_test.go) 要求“先学后练”和“直接摸底”常驻。改验导览可用、建议能跳过、第一问与「出题」都能触达。
+- [TestHeadlessFreeAskLiberated](../desktop/headless_smoke_test.go) 手动切模式且断言有逐轮联网开关。改验默认输入、无选区提问、回答正常和外部搜索调用记录。
+- [TestStudyResumeScopeAndReview](../desktop/study_test.go) 要求另一目标不直接继承当前历史。把按需返回旧问题和无关内容不串入分成两个断言，保留版本、跨会话、重启与正式练习隔离。
+
+后续阶段的存储、压缩、工具调用要求统一见[产品方案](product.md)第 5–9 节。正式练习的评分、求助与核实要求见[护栏与评测](guardrail_and_eval.md)。

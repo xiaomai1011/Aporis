@@ -56,6 +56,10 @@ func weaknessReasonLabel(reason string) string {
 		return "用提示且未达标"
 	case strings.HasPrefix(reason, "used_hint_L"):
 		return "依赖提示"
+	case reason == "guess_unverified":
+		return "待独立验证"
+	case reason == "passed_on_retry":
+		return "补答通过（待独立复测）"
 	default:
 		return reason
 	}
@@ -257,12 +261,19 @@ func (s *AppState) weaknessCard(c *ui.Context, w memory.Weakness) {
 						ui.Text(c, "备注："+notes).FontSize(13).TextColor(t.TextMuted).MaxLines(3)
 					}
 
+					if goal := strings.TrimSpace(w.NextVerifyGoal); goal != "" {
+						ui.Text(c, "下次验证："+goal).FontSize(12).TextColor(t.TextMuted).MaxLines(2)
+					}
+
+					if w.PersonalArchived {
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+							weaknessChip(c, "已个人归档", t.TextMuted, t.TextMuted.Alpha(0.14))
+						})
+					}
+
 					meta := "创建于 " + weaknessTimeText(w.CreatedAt) +
 						" · 会话 " + weaknessShortID(w.SessionID) +
 						" · 资料 " + weaknessShortID(w.SourceID)
-					if reason := strings.TrimSpace(w.Reason); reason != "" {
-						meta += " · 原因 " + reason
-					}
 					ui.Text(c, meta).FontSize(12).TextColor(t.TextMuted)
 				})
 
@@ -273,7 +284,17 @@ func (s *AppState) weaknessCard(c *ui.Context, w memory.Weakness) {
 						Tooltip("单开复测会话并自动出题，独立掌握后自动从清单归档。").
 						Disabled(s.Busy)
 					if retest.Clicked() {
-						s.StartWeaknessRetestAsync(w.ID)
+						s.StartTargetRetestUnifiedAsync(w.ID)
+					}
+					archiveLabel := "个人归档"
+					if w.PersonalArchived {
+						archiveLabel = "取消个人归档"
+					}
+					archive := ui.Button(c, archiveLabel).
+						Tooltip("仅个人整理，不改变客观成绩与复测要求").
+						Disabled(s.Busy)
+					if archive.Clicked() {
+						s.SetWeaknessPersonalArchivedAsync(w.ID, !w.PersonalArchived)
 					}
 				case memory.WeaknessResolved:
 					ui.Column(c).Gap(4).AlignItems(ui.End).Shrink(0).Children(func() {

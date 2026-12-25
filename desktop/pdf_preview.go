@@ -12,10 +12,19 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 )
+
+// tools/build-windows.go enables the embedded viewer only after installing
+// the MyGo v0.11.1 WebView2 cleanup. Plain Windows builds use the OS reader.
+var webViewCleanup string
+
+func embeddedPDFEnabled() bool {
+	return runtime.GOOS != "windows" || webViewCleanup == "enabled"
+}
 
 // pdfPreviewServer 仅监听本机回环地址，用随机令牌保护原课件 PDF 文件访问。
 type pdfPreviewServer struct {

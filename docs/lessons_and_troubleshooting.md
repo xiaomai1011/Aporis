@@ -1,8 +1,85 @@
-# 开发实录：核心问题、根因分析与工程解决方案
+# 故障排查与开发实录
 
-本文按领域沉淀 Aporis 从 Phase 0 到 Phase 5 在真实资料、真实交互与 Windows 桌面环境中实测踩过并已解决的问题。每条按「现象 → 根因 → 解决方案 → 验证与回归防线」整理，便于后续维护与避免回归。
+当前需求见[产品方案](product.md)，首批工作见[开发交接](../AGENTS.md)。本文件记录已知问题与项目沿革。
 
----
+## 现阶段优先检查
+
+- 启动失败时先检查配置文件编码和 JSON 结构。
+- 导入失败时查看解析警告，并对照原 PDF 页面。
+- 模型超时或返回不完整时保留草稿和学习位置，重试前不要重复写入事件。
+- 关闭程序后检查数据库完整性和 WAL 状态。
+- 长对话缺少前文时查看目标版本、历史条数、归档缓存（`study_archive_cache`）与装配报告；当前归档按固定 12 条消息窗口分段，支持原文回查，尚未按模型剩余 token 水位动态触发语义压缩。
+
+## 已修 · RC3 离线守门语序漏水、泛词串入 Wine 与拒跑卡片断点
+
+2026-12-25，RC2 独立对抗验收暴露 5 类确定性边界与接线缺陷，已在 RC3 收口修复：
+
+1. **整轮离线守门绕过**：`desktop/search_intent.go` 原按句末标点拆句，导致逗号分隔且“为什么/什么是”在前的句子（如“为什么 KNN 要标准化，这轮保持离线。”）以及“不要把这段话发给远程模型”漏过拦截。现改为按含逗号的短分句判定，仅同短分句内且无引号外明确指令的元讨论才放行，并覆盖“发给/传给远程模型”禁令，同时保留“离线学习是什么？”和“不要搜索，解释一下 KNN”的正常放行。
+2. **泛词劫持无关课程与本地计算**：`wine_experiment.go` 原将“上次的/同上”等泛词视作 Wine 续跑，且 `tutor_modes.go` 覆盖了已选中的 `calculate`。现移除泛时间词盲触，仅当 `plan.Tool == "lesson"`、当前会话当前目标存在可复用成功 Wine 记录且用户明确要求继续/修改实验参数时才继承续跑。
+3. **Wine 语序、`k` 词边界与参数校验**：取消 `runIdx < teachIdx` 的语序限制，改按分句判断执行意图；对非参数 `k`（`KNN`/`k-means`/`k折`/`sklearn`）做词法屏蔽，禁止 `wineKMultiRe` 跨逗号吞非 `k` 单位（如“3句话”“一两句话”“70-30 划分”）；补齐“留 20% 样本作测试集 / 使用 80% 样本训练”等后置划分拦截，以及“把随机种子改成 19 再跑一次”的动词解析。
+4. **条件延迟出题、作业纯计算与「实验未运行」卡片接线**：`study_plan.go` 拦截“等我说准备好了/假设我对你说”等条件假设前提并放开作业场景下的全部本地纯计算工具（算式/距离/统计）；`tutor_modes.go` 拒跑分支现将 `toolEvidence` 写入 `result.Experiment` 供 `wbExperimentCard` 在真实提交与重开链路渲染「实验未运行 + 未运行原因」，同时 `previousStudyExperiment` 与 `learning_context.go` 严格只读取 `已本地` 成功记录以防失败记录污染继承。
+5. **PDF 封面/目录去噪与 Starlark 报错中文化**：左栏默认「学习目标」和左下角 `掌握 X/Y` 计数过滤 PDF 封面页与目录页（归入「全部页与原题」展开查看）；`core/experiment/vm.go` 将禁用 `while` 与递归的 resolve/eval 报错中文化，不再暴露 `lesson.star:` 与英文方言提示。
+
+```powershell
+$env:CGO_ENABLED='0'
+go test -count=1 ./core/experiment ./core/grounding ./core/pedagogy ./desktop -run '^Test(WhileAndRecursionRestricted|PublicQuery|Wine|ExtraPlan|TurnRequiresOffline|OfflineTurn|RC2UI|RC3|ContextIsolation)'
+```
+
+## 已修 · 回答结束后输入丢失或关窗漏记
+
+2026-12-25，在学生打断讲解并要求保留待办时，状态提示消失和待办条出现可能同时发生。MyGo 默认按父控件和位置识别子控件。页面和输入区现在都使用稳定键，避免在下一次文字输入到达时替换编辑器。
+
+后台已生成完整回答但窗口没有重绘时，保存逻辑可能仍排在 UI 队列中。通过原生程序的定向按键、隔离数据库和临时诊断输出确认 Enter 已提交。在不强制重绘的情况下关闭，原实现会少一条学习记录。关窗现在等后台退出后只处理仍属于当前会话的普通学习完成回调。打断、过期和考试求助仍走原来的保护逻辑。
+
+```powershell
+$env:CGO_ENABLED='0'
+go test -count=1 ./desktop -run '^Test(ComposerTypingAsReminderAppears|StudyCloseBeforeNextFrame|ComposerStudyPartialThenInterrupt)$'
+```
+
+## 已修 · 桌面测试在导入短材料时访问外网
+
+2026-12-24 · 测试在初始化前写入离线配置。普通导入不自动外搜，内核保留显式 always 对照。桌面端根据全局许可和当前问题决定是否查证。`TestStudyMaterialControlsAndSearchCalls` 已通过，离线 0 次、普通讲义 0 次、明确允许检索时本地替身 1 次。以下为旧故障复现记录。
+
+12 月 23 日的一次 `go test ./desktop -timeout 60s` 用尽整包时间。超时时 `TestTutorAppealAndPersonalMarksStaySeparated` 刚运行约 1 秒，栈在 `WaitIdle → importAndExpandTutorTargets`，后台正通过 DuckDuckGo 查速查卡。该证据只能证明当时存在真实网络等待，不能据此判断申诉功能失败或单个请求耗时 60 秒。
+
+[无头测试](../desktop/headless_smoke_test.go)用空配置创建 `NewAppState`。[默认设置](../desktop/config.go)启用自动搜索。随后只改 `state.EnableWebSearch` 无法撤销已装配进 Harness 的搜索器。[导入](../core/engine/harness.go)会传递该搜索器，[速查卡提取](../core/knowledge/extractor.go)在自动模式下会对图片或正文合计不足 600 字符的资料触发查证，最多处理三张卡。
+
+建议按 [TestStudyResumeScopeAndReview](../desktop/study_test.go) 的做法，在创建测试状态前给临时目录写入 `WebSearchEnabled=false`、`WebSearchProvider="off"`。需验证搜索的用例使用可计数的本地替身。分别断言离线路径零外呼、明确允许且需要检索时调用替身。检查重开后设置仍一致。`GOPROXY=off` 只影响 Go 模块下载。
+
+隔离完成后先定向复测，再做发布候选回归。若重命名旧用例，同步更新命令并核对有用例实际执行。
+
+```powershell
+go test -count=1 -v -timeout 90s ./desktop -run '^(TestTutorAppealAndPersonalMarksStaySeparated|TestStudyResumeScopeAndReview|TestHeadlessImportShowsTeachingEntriesDirectly|TestHeadlessFreeAskLiberated)$'
+```
+
+## Windows 启动时提示配置解析失败
+
+如果弹窗指向 `%APPDATA%\Aporis\config.json`，并显示 `invalid character '\ufeff' looking for beginning of value`，请先检查文件开头。UTF-8 的字节顺序标记（BOM）为 `EF BB BF`。旧版把它直接传给 JSON 解码器，在打开学习库前就会失败。
+
+优先使用已修复的 `Aporis.exe`，无需改动配置或删除 `aporis.db`。必须使用旧版时，先备份配置，再用编辑器另存为 UTF-8 无 BOM。若错误指向其他字符，请检查 JSON 语法和字段类型。
+
+[`LoadAppConfig`](../desktop/config.go) 只在内存中跳过文件头的一个 BOM，保留字符串内的同一字符。下面的测试覆盖正常启动和无效配置。
+
+```powershell
+go test ./desktop -run 'TestStartupWithUTF8BOMConfig|TestLoadAppConfigRejectsMalformedBOMConfig'
+```
+
+## 项目沿革
+
+| 阶段 | 交付与取舍 |
+| --- | --- |
+| Phase 0 · 换用 Go | 从原 Python / Web 原型迁移到 Windows 中文输入、单文件分发和本地运行。 |
+| Phase 1 · 内核 | 先串起资料导入、出题、提示、评分、复测和速查，再接入图形界面。 |
+| Phase 2 · 桌面 | 用 MyGo Native UI 建立资料导航、对话舞台和右侧课件对照，加入多会话和无头界面测试。 |
+| Phase 3 · 资料依据 | 引入 Agent 规则和可配置的资料/网页依据，保留原文定位与核实记录。 |
+| Phase 4 · 本地扩展 | 支持规则包和独立进程插件，优先保证本机信任和协议兼容。 |
+| Phase 5 · 评测 | 引入 eval，比较裸模型、确定性护栏和双层护栏，补齐回归测试与许可证。 |
+| Phase 6 · 私人老师转向 | 真实材料测试显示，默认模式过于像刷题系统。设计收敛为默认自由对话、独立出题、Agent 自主工具调用和课程级学习记忆。 |
+| Phase 7 · 长对话连续性 | 参考 Codex Memories 和 Billion Context，规划后台记忆提取、跨知识点衔接以及增量可逆上下文压缩。 |
+
+## 历史问题
+
+以下各项保留 Phase 0–5 的故障现象、原因与当时的处理方式。当前活动评分规则见[护栏与评测](guardrail_and_eval.md)。
 
 ## 一、教学交互、出题与客观评分问题
 

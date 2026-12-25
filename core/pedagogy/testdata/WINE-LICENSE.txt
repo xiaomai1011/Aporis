@@ -1,0 +1,8 @@
+Wine dataset
+Stefan Aeberhard and M. Forina. Wine. UCI Machine Learning Repository.
+https://doi.org/10.24432/C5PC7J
+https://archive.ics.uci.edu/dataset/109/wine
+Licensed under Creative Commons Attribution 4.0 International (CC BY 4.0).
+https://creativecommons.org/licenses/by/4.0/
+The original wine.data file from https://archive.ics.uci.edu/static/public/109/wine.zip is embedded unchanged.
+Data splits, normalization, training and metrics are computed by Aporis at run time.

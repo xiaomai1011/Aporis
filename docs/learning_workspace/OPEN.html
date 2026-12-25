@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Aporis · 我的学习空间 · 交互样稿</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;padding:0}body{font-family:var(--font-sans,"Segoe UI"),"Microsoft YaHei UI",sans-serif;background:var(--background,#fff);color:var(--foreground,#1e302b);font-size:14px;line-height:1.65}button,input,textarea,select{font:inherit;color:inherit}button{cursor:pointer;border:0;background:none;display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:7px 10px;border-radius:8px;text-align:left;transition:background .15s,color .15s;line-height:1.42}button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid #cd975b;outline-offset:2px}button:disabled{opacity:.46;cursor:default}svg{width:17px;height:17px;flex:none;vertical-align:middle}h1,h2,h3,h4,p{margin:0}h1,h2,h3,h4{line-height:1.45}h1{font-weight:650;font-size:25px;letter-spacing:.2px}h2{font-size:21px}h3{font-size:16px}strong,b{font-weight:630}em{font-style:normal}small{font-size:12px}
+#demo{display:flex;flex-direction:column;min-width:0}
+#demo>.demo{display:flex;align-items:center;flex-wrap:wrap;gap:5px 12px;color:var(--muted-foreground,#53635f);font-size:12px;background:var(--muted,#f5f6f4);padding:6px 16px;border-bottom:1px solid var(--border,#e1e6e3)}
+.demo b{color:var(--foreground,#223730)}.demo button{padding:5px 7px}.demo button:hover{background:var(--accent,#dfebe4);color:var(--accent-foreground,#154839)}.demo svg{width:14px;height:14px}
+.grow{flex:1}.row{display:flex;gap:9px;align-items:center;flex-wrap:wrap}.between{justify-content:space-between}.stack{display:grid;gap:13px}
+#app{--fg:#213834;--green:#155f4e;--muted:#657770;--warm:#a15d24;--soft:#e8f2eb;--line:#e1e8e3;--paper:#fafaf6;--bg:white;--rail:218px;--right:324px;display:grid;grid-template-columns:var(--rail) minmax(0,1fr);min-width:0;flex:1;position:relative;color-scheme:light;background:var(--bg);color:var(--fg);font-family:"Segoe UI","Microsoft YaHei UI",sans-serif;overflow-wrap:anywhere}
+#app button:not(:disabled):hover{background:#e9f0eb;color:#124739}#app button.btn{background:var(--green);color:white;padding:10px 17px;font-weight:600}#app button.btn:hover{background:#0d473b;color:#fff}.btn svg{width:16px}.outline{border:1px solid #d4dfd8;background:white}.lite{font-size:13px;color:var(--green);padding:6px 8px}.lite svg{width:15px;height:15px}.quiet,.small,.meta{color:var(--muted);font-size:13px}.small{font-size:12px}.meta{font-size:12px;letter-spacing:1px;font-weight:550}.label{color:var(--green);font-size:12px;letter-spacing:1.3px;font-weight:650}
+nav{background:#f1f5f1;border-right:1px solid #dfe7e0;padding:22px 14px 15px;display:flex;flex-direction:column;gap:5px}nav button{justify-content:flex-start;width:100%;gap:11px;padding:10px 13px;font-size:14px;color:#40554e}
+.brand{display:flex;gap:10px;margin:0 10px 22px;align-items:center;color:#114d41;letter-spacing:-1px;font:600 26px Georgia,serif}.brand svg{width:31px;height:31px}
+#app nav button.on{background:#dceae0;color:#134f42;font-weight:650}nav .break{height:1px;background:#d9e3db;margin:13px 6px}
+nav .sublabel{padding:5px 10px;color:#697b70;font-size:11.5px;letter-spacing:1px}.course{margin:3px 11px 6px;display:flex;align-items:center;gap:9px}.book{display:grid;place-items:center;background:#245f51;color:#fff;width:27px;height:33px;border-radius:2px 5px 5px 2px;box-shadow:inset 4px 0 #194b41}.course small{display:block;color:var(--muted);font-size:11px}.course b{font-size:14px}.idx{font-size:11px;font-family:Consolas,monospace;color:#6b8379}.topic{font-size:13px;padding:9px 10px}.from{margin-top:15px}
+#app .topic.current{color:var(--green);font-weight:650;background:white;box-shadow:0 1px 4px #123e3012}
+.dot{display:inline-block;width:7px;height:7px;background:#8ca69a;border-radius:50%;flex:none}.dot.honey{background:#c18240}.dot.jade{background:#348268}
+main{min-width:0;display:flex;flex-direction:column}
+.top{padding:14px 26px;min-height:64px;border-bottom:1px solid var(--line);display:flex;gap:7px;align-items:center;color:var(--muted);font-size:13px;flex-wrap:wrap}.top strong{color:var(--fg)}.top .sep{color:#a6b4ac;margin:0 3px}.top .polite{display:flex;align-items:center;gap:6px;font-size:12px}.top .outline{padding:7px 11px}
+.panes{display:grid;grid-template-columns:minmax(0,1fr) var(--right);flex:1;min-height:0}.panes.solo{grid-template-columns:minmax(0,1fr)}.panes>section{min-width:0}.reader{display:flex;flex-direction:column;min-height:0}
+.lesson{padding:26px clamp(22px,3vw,53px) 18px;flex:1;min-height:0}.lesson>*,.inputwrap>*,.center{max-width:800px;margin-inline:auto}.lesson h1{margin-bottom:8px}
+.me{background:#f1f4f3;padding:13px 17px;border-radius:15px 15px 3px 15px;margin-top:22px;margin-bottom:20px;margin-left:auto;max-width:min(92%,660px);width:fit-content}
+.teacher{font-size:15px;line-height:1.86}.author{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--green);font-weight:600;margin-bottom:9px}.author svg{width:22px;height:22px}.teacher p+p{margin-top:11px}
+.figure{padding:17px 20px;background:#fafaf5;border:1px solid #e7e9df;border-radius:13px;margin:16px 0 12px}.figure .row{font-size:12px}.blocks{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;align-items:end;margin-top:11px}.bar{text-align:center;color:#4b6159;border-bottom:1px solid #d5ded7;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:3px;font-size:14px;font-variant-numeric:tabular-nums}.bar i{background:#c7dcd2;width:65%;border-radius:3px 3px 0 0}.bar.med i{background:#21765d}.bar.med{color:var(--green);font-weight:700}.bar.last i{background:#d8995c}.bar.last{color:#9f5b23}.figcap{font-size:12px;display:grid;grid-template-columns:1fr 1fr 1fr 1fr 1fr;gap:8px;color:var(--muted);text-align:center;margin-top:5px}.figcap span:nth-child(3){color:var(--green);font-weight:600}
+.statline{border-top:1px dashed #d3dbd4;margin-top:13px;padding-top:12px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}.statline b{font-size:18px;margin-left:6px}.green{color:var(--green)}.warm{color:var(--warm)}
+.inputwrap{padding:15px clamp(22px,3vw,53px) 19px}.choices{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:9px}.choices button{border:1px solid #dbe5dc;font-size:13px;border-radius:18px;padding:7px 12px;color:#315449}.choices button:first-child{background:var(--soft);border-color:var(--soft);color:#0c5c45}.composer{border:1px solid #cedbd2;box-shadow:0 2px 10px #16453209;padding:13px 15px;border-radius:15px;background:white;display:flex;align-items:center;gap:9px;color:#6b7a73;font-size:13px}.composer button{max-width:100%}.composer select{flex:1;min-width:0;border:0;outline-offset:0;background:white;max-width:100%}
+aside{border-left:1px solid var(--line);background:var(--paper);min-width:0;padding:19px 20px}.segments{background:#ecefe8;padding:4px;display:flex;gap:2px;border-radius:10px;margin-bottom:20px}.segments button{flex:1;font-size:13px;padding:7px 5px;color:var(--muted)}
+#app .segments button.on{background:white;color:var(--green);box-shadow:0 1px 3px #23473717;font-weight:600}
+aside .segment{border-bottom:1px solid var(--line);padding:15px 0}.segment h4,.tile h4{font-size:13px;display:flex;gap:7px;align-items:center;margin-bottom:6px}.segment .lite{margin-top:5px;padding:5px 1px}.segment p{font-size:14px}.quote{border-left:3px solid #b4d0bc;padding-left:10px;margin:8px 0;white-space:pre-line}.post{margin-top:16px}.post button{width:100%}
+.pad{padding:30px clamp(22px,4vw,75px);flex:1;min-width:0}.wide{max-width:1050px;margin:auto}.lead{font-size:15px;color:var(--muted);margin-top:6px}.tile{padding:20px;border:1px solid var(--line);border-radius:14px;background:white;min-width:0}.tile>*+*{margin-top:10px}.tint{background:var(--soft);border-color:#dce9df}.cream{background:#fff9ef;border-color:#f1e4cf}.tag{display:inline-flex;align-items:center;gap:5px;font-size:12px;background:var(--soft);color:#1a624c;padding:4px 9px;border-radius:7px}.tag.amber{color:#95521b;background:#fcf1dc}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.line{height:1px;background:var(--line);margin:16px 0}.mt{margin-top:20px}.mt2{margin-top:30px}.filter{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:18px 0}.filter button{border:1px solid var(--line);padding:7px 13px;border-radius:20px;font-size:13px}.filter button.on,#app .filter button.on:hover{background:var(--fg);color:white;border-color:var(--fg)}
+.search{display:flex;align-items:center;gap:10px;padding:10px 13px;border:1px solid #cedad2;border-radius:9px;background:white}.search input{border:0;min-width:0;width:100%;background:none;outline:none}.search:focus-within{outline:2px solid #639783}
+textarea{width:100%;padding:12px;border-radius:8px;border:1px solid #b7cbbf;resize:vertical;background:white}label.option{display:flex;gap:9px;align-items:center;padding:11px 0}input[type=radio],input[type=checkbox]{accent-color:var(--green);width:16px;height:16px}
+.pick{width:100%;padding:12px 15px;justify-content:flex-start;background:#f6f8f6;border:1px solid var(--line);font-size:14px;margin-top:8px}
+.narrow,.switcher{display:none}.hide{display:none!important}
+html,body,#demo{height:100%}#app,main{min-height:0}nav,.lesson,aside,.pad{overflow-y:auto;scrollbar-width:thin;scrollbar-color:#cddad1 transparent}.slip{padding:15px 17px;background:#f0f5f0;border-radius:11px;margin:15px 0;font-size:14px}
+@media(max-width:1230px){#app{--rail:192px;--right:295px}aside{padding:16px}nav{padding:17px 10px}.lesson,.inputwrap{padding-left:22px;padding-right:22px}.top{padding:12px 20px}.top .polite{display:none}}
+@media(max-width:1049px){#app{--rail:184px}.panes{grid-template-columns:minmax(0,1fr)}.panes:not(.one) aside,.panes.one .reader{display:none}.panes.one aside{display:block;border:0;padding:20px 24px}.switcher{display:inline-flex}.fullonly{display:none}.top{min-height:56px}.grid{gap:10px}.pad{padding:23px}.top button{padding:7px 8px}}
+@media(max-width:800px){#app{display:flex;flex-direction:column}.brand{font-size:21px;margin:0 9px 0 1px}.brand svg{width:23px;height:23px}.narrow{display:inline-flex}nav{display:flex;flex-direction:row;align-items:center;flex-wrap:wrap;border:0;border-bottom:1px solid var(--line);padding:10px 13px;gap:5px;overflow:visible}nav .desk{display:none}nav button{width:auto;padding:8px;gap:5px;font-size:13px;white-space:nowrap}main{flex:1}.grid{grid-template-columns:1fr}.top{padding:9px 16px}.lesson{padding:18px 18px 8px}.inputwrap{padding:12px 17px 16px}.teacher{font-size:14px}.top .smhide{display:none}h1{font-size:22px}.pad{padding:20px 16px}.tile{padding:16px}.me{margin-top:14px;margin-bottom:14px}.figure{padding:13px 15px}.demo .metaextra{display:none}}
+@media(max-width:540px){#demo>.demo{padding:5px 9px;gap:4px}.demo .smallest{display:none}.brand span{display:none}.brand{margin:0 2px}nav{padding:8px;gap:2px}nav button{font-size:12px;padding:7px 6px}nav button svg{display:none}.top{font-size:12px;padding:8px 12px;gap:4px}.top .outline{padding:6px}.lite{font-size:12px}.choices{gap:5px}.choices button{padding:7px 8px;font-size:12px}.top .sep{margin:0}.statline b{font-size:16px}.composer{padding:11px 9px}.composer select{font-size:12px}.me{max-width:98%}.pad h1{font-size:21px}.figcap{font-size:11px}.figcap span{white-space:nowrap}.panes.one aside{padding:16px}}
+@media(max-height:740px) and (min-width:801px){.top{min-height:51px;padding-top:8px;padding-bottom:8px}.lesson{padding-top:16px}.me{margin:12px 0 13px auto}.figure{margin:10px 0;padding:10px 14px}.inputwrap{padding-top:6px;padding-bottom:12px}.teacher{font-size:14px}.composer{padding:8px 12px}nav{gap:2px}.brand{margin-bottom:11px}}
+@media(max-height:740px) and (min-width:801px){.lesson .figure{margin-top:7px;padding:8px 14px}.figure .statline{padding-top:7px;margin-top:6px}.teacher .author{margin-bottom:4px}.lesson .me{padding:10px 15px}}
+</style>
+</head>
+<body><div id="demo"><div class="demo"><b>交互样稿</b><span>模拟数据 · 未连模型</span><span class="metaextra" id="saved"></span><span class="grow"></span><button data-a="start">初次打开</button><button data-a="resume">模拟重开</button><button data-a="reset">重置</button></div><div id="app"></div></div>
+<script>
+(()=>{
+'use strict';
+const $=s=>document.querySelector(s);
+const ico={brand:'<path stroke="none" fill="currentColor" d="M3 20 10 4a2.2 2.2 0 0 1 4 0l7 16h-5l-4-11-4.8 11z"/><circle stroke="none" cx="11.9" cy="18.3" r="2.15" fill="#c8914e"/>',book:'<path d="M3 4q6-1 9 2 3-3 9-2v15q-6-1-9 2-3-3-9-2zM12 6v15"/>',library:'<path d="M4 4v16M9 4v16m5-15 6 14"/>',review:'<path d="M3 11a9 9 0 1 1 2 7M3 4v7h7M12 7v5l3 2"/>',setting:'<path d="M3 6h10m4 0h4M3 18h4m4 0h10M3 12h4m4 0h10"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="9" cy="18" r="2"/>',next:'<path d="M4 12h16m-6-6 6 6-6 6"/>',plus:'<path d="M4 12h16M12 4v16"/>',back:'<path d="M20 12H4m6-6-6 6 6 6"/>',source:'<path d="M5 3h10l4 4v14H5zM8 11h8M8 15h6M14 3v5h5"/>',edit:'<path d="m4 15-1 6 6-1L21 8l-5-5zM13 6l5 5"/>',search:'<circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/>',check:'<path d="m4 13 5 5L20 6"/>',panel:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M14 4v16"/>',clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l4 2"/>',send:'<path d="M12 20V4M5 11l7-7 7 7"/>',map:'<path d="M4 4h6v6H4zM14 14h6v6h-6zM7 10v7h7M17 10V7h-4"/>'};
+const icon=t=>'<svg aria-hidden="true" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round" fill="none">'+ico[t]+'</svg>';
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+function b(a,t,cls='',i='',tail=''){return `<button class="${cls}" data-a="${a}">${i?icon(i):''}${t}${tail?icon(tail):''}</button>`}
+const topics=['算术平均数','中位数','平均数与中位数','加权平均数'];
+const desc=['把总量平分给每个人','先排序，再找中间的位置','同一组数据，怎样选一个合适的数？','两组人数不同，怎样合起来算？'];
+const source=['把全部观察值相加，再除以观察值的个数。均值乘人数，应该能还原总量。','把数据从小到大排列。奇数个取正中间的数，偶数个取中间两个数的平均。','要描述一个典型顾客等多久，可以观察中位数。少数很大的值会明显拉高算术平均数。分摊真实总成本时，需要把所有消耗算进去。','各组均值先乘各组人数，还原出两组各自的总量。相加后，再除以合计人数。直接平均两个均值相当于让每组权重相等。'];
+const original='等了 2、3、3、4、48 分钟。我把总时间平分给五个人，算出 12。为什么不能告诉顾客通常要等 12 分钟？';
+const editMsg='我抄错了，最后一个是 58。请你替我重算。';
+const plain='12 分钟算对了。它回答的是“把等待时间平摊，每人分到多少”。可五个人里有四个等了不到五分钟。对普通顾客来说，排在正中间那个人的 3 分钟更有代表性。';
+const corrected='你把 48 改成了 58。现在总计 70 分钟，我重算的平均数是 14 分钟，中位数还是 3 分钟。';
+const why='假如最长的一次等待增加 10 分钟，平分给五个人，每个人就多 2 分钟。排在正中间的那个人没变。';
+const good='不能。准备赔付要保留总量，得按平均数乘人数。';
+const initial=()=>({t:2,fix:false,why:false,skill:true,style:'生活举例',answer:'',ignored:false,mine:{},seen:[2],weighted:false,bookmarks:[],later:false});
+const key='aporis.demo.learning.sample.v3';let local=false;
+function load(){try{const raw=localStorage.getItem(key);local=true;return raw?{...initial(),...JSON.parse(raw)}:initial()}catch{return initial()}}
+let d=load(),page='study',tab='notes',thin=false,hide=false,query='',filter='all',view=2,duration=5,prior='study',quiz=false,exam=[],editing=false,lab='',chosen='';
+function save(){try{localStorage.setItem(key,JSON.stringify(d));local=true}catch{local=false}$('#saved').textContent=local?'示例保存在本机浏览器':'仅本次预览保存'}
+function amount(){return d.fix?14:12}
+function target(i,active=false){return b('topic'+i,`<span class="idx">0${i+1}</span>${topics[i]}`,'topic '+(active?'current':''))}
+function nav(){
+ return `<nav><div class="brand">${icon('brand')}<span>Aporis</span></div>${[['study','学习','book'],['lib','知识库','library'],['review','复习','review']].map(([a,t,i])=>b(a,t,(page===a||page==='exam'&&a==='review')?'on':'',i)).join('')}<div class="desk"><div class="break"></div><div class="sublabel">我的课程</div><div class="course"><span class="book">${icon('book')}</span><div><b>描述统计</b><small>第 1 章 · 数据的中心</small></div></div>${topics.map((_,i)=>target(i,d.t===i&&page==='study')).join('')}</div><div class="grow"></div>${b('start','添加资料','desk','plus')}${b('settings','偏好与技能',page==='settings'?'on':'','setting')}</nav>`
+}
+function barTop(t,actions=''){return `<div class="top">${b('directory','描述统计','lite','book')}<span class="sep">/</span><strong>${t}</strong><span class="grow"></span>${actions}</div>`}
+function sheet(title,sub,body){return barTop(title)+`<section class="pad"><div class="wide"><h1>${title}</h1><p class="lead">${sub}</p>${body}</div></section>`}
+function graph(){
+ const vals=[2,3,3,4,d.fix?58:48];
+ return `<div class="figure"><div class="row between"><b>按等候时间排序</b><span class="small">5 位顾客 · 分钟</span></div><div class="blocks" role="img" aria-label="从小到大为 ${vals.join('、')} 分钟">${vals.map((v,i)=>`<div class="bar ${i===2?'med':i===4?'last':''}">${v}<i style="height:${(v*1.5).toFixed(1)}px"></i></div>`).join('')}</div><div class="figcap"><span>第 1 位</span><span>第 2 位</span><span>中间</span><span>第 4 位</span><span>第 5 位</span></div><div class="statline"><span class="green">中位数<b>3</b> 分钟</span><span class="warm">平均数<b>${amount()}</b> 分钟</span>${b('source','讲义 p.3','lite','source')}</div></div>`
+}
+function notes(i){
+ const ans=d.answer==='total';
+ if(i===0)return [['own','我会用的方法','“把总时间平分给五个人。” 按最初的 48 分钟算出均值 12。'],['teacher','记住这条关系','平均数 × 人数 = 总量。']];
+ if(i===1)return [['teacher','老师的例子','把五个数排好，正中间是 3。有没有排到 58 分钟，不改变这一位。'],['ref','还可以想想','如果一共有六个人，正中间在哪儿？']];
+ if(i===3)return [['ref','从已经会的地方开始','你用过“总量平分”。先把每组的总量找回来，就能继续用这个方法。'],...(d.weighted?[['teacher','老师演示','4 人每人 5 分钟，6 人每人 10 分钟。总量 80 分钟，10 人平均 8 分钟。']]:[])];
+ const result=[['own','我会用的方法','“把总时间平分给五个人。” 你用原数据算出了 12 分钟。']];
+ if(d.fix)result.push(['change','我更正的数据','最后一位等了 58 分钟，原来抄成了 48。']);
+ result.push(['teacher','老师的示例',d.fix?'更正后老师算出平均数 14、中位数 3。报告典型等待时长，选 3 分钟。':'典型等待看中间那位，3 分钟。平摊全部等待时间，平均是 12 分钟。']);
+ if(ans)result.push(['own','我解释过的用途',good]);
+ result.push(['open','我问过的问题','“为什么不能告诉顾客通常要等 12 分钟？” '+(d.ignored?'保留在笔记里，已撤下推荐。':ans?'已经理解赔付。还可以换场景选一次典型值。':'听过讲解，可以换个用途试试。')]);
+ return result
+}
+function segment(x,i){let [k,t,v]=x;return `<section class="segment"><h4 class="${k==='open'?'warm':'green'}"><span class="dot ${k==='open'?'honey':'jade'}"></span>${t}</h4><p>${v}</p>${['own','teacher','change'].includes(k)?b('ref_'+(k==='own'?(t==='我会用的方法'?'原始计算':'小练习'):k==='change'?'更正':i===3?'演示':i===2&&d.fix?'重算':'讲解'),'看出处','lite','source'):k==='open'&&i===2&&!d.ignored?b('ignore','暂不推荐','lite'):''}</section>`}
+function personal(i){
+ if(editing)return `<div class="post stack"><b>我的补充</b><textarea aria-label="我的补充" id="note" rows="3" maxlength="400" placeholder="用自己的话写一句…">${esc(d.mine[i]||'')}</textarea><div class="row">${b('saveNote','保存','btn')+b('cancel','取消','outline')}</div></div>`
+ return `<div class="post">${d.mine[i]?'<b>我的补充</b><div class="quote">'+esc(d.mine[i])+'</div>':''}${b('edit',d.mine[i]?'编辑我的补充':'写一句自己的理解','outline','edit')}</div>`
+}
+function log(i){
+ if(i===3)return `<div class="segment"><h4>知识联系</h4><p>第 1 节 · 算术平均数</p>${b('topic0','回到总量平分','lite','back')}</div>${d.weighted?'<div class="segment"><h4>老师演示</h4>（4 × 5 + 6 × 10）÷ 10 = 8 分钟</div>':''}`;
+ const seq=[['我 · 原始计算',original],['老师 · 讲解',explanation()]];
+ if(d.fix)seq.push(['我 · 更正',editMsg],['老师 · 重算',corrected]);
+ if(d.why)seq.push(['我','再给我解释一下极端值。'],['老师',why]);
+ if(d.answer)seq.push(['我 · 小练习',d.answer==='total'?good:d.answer==='middle'?'可以，典型值是 3。':'还不太确定，请直接讲。'],['老师',feedback()]);
+ return '<div class="small">来自「平均数与中位数」的关联记录</div>'+seq.map(([a,v])=>`<div class="segment ${chosen&&a.includes(chosen)?'slip focusref':''}"><h4>${a}</h4><p>${v}</p></div>`).join('')
+}
+function rail(i){
+ return `<aside><div class="segments">${[['notes','笔记'],['source','讲义'],['record','记录']].map(([a,t])=>b(a,t,tab===a?'on':'')).join('')}</div>${tab==='notes'?`<div class="row between"><h3>我的学习笔记</h3><span class="small">${d.skill?'已整理':'原话模式'}</span></div>${d.skill?notes(i).map(x=>segment(x,i)).join(''):`<div class="slip">已停用「个人复习笔记」。演示切换为原话预览，旧笔记仍保留。</div>${log(i)}`}${d.ignored&&i===2?b('ignore','恢复本节推荐','lite','review'):''}${personal(i)}`:tab==='source'?`<div class="label">描述统计讲义　/　p.${i+1}</div><h3 class="mt">${topics[i]}</h3><p class="quote">${source[i]}</p><div class="small">样稿自编讲义 · 第 ${i+1} 节</div><div class="line"></div><h4>相关知识</h4>${topics.map((_,j)=>j!==i?target(j):'').join('')}`:log(i)}</aside>`
+}
+function byTutor(t){return `<div class="teacher"><div class="author">${icon('brand')}私人老师</div>${t}</div>`}
+function explanation(){return d.style==='一行算式'?'平均数 = (2 + 3 + 3 + 4 + 48) ÷ 5 = 12。中位数 = 第 3 个数 = 3。这里问典型等候时长。':plain;}
+function script(i){
+ if(i===2){
+ let message=explanation();
+ return `<div class="me">${original}</div>${byTutor('<p>'+message+'</p>') }${d.fix?'<div class="me">'+editMsg+'</div>'+byTutor(corrected):''}${graph()}${d.why?'<div class="me">再给我解释一下极端值。</div>'+byTutor(why):''}`
+ }
+ return `<div class="slip">${desc[i]}</div>${byTutor(['<p>把五个人的等待时间想成一块蛋糕。要让每个人分到一样多，就把它切成五份。</p><p>最初的总数是 60。你当时算出 60 ÷ 5 = 12。'+(d.fix?'后来你更正了数据，新的总数是 70。':'')+'</p>','<p>2、3、3、4、'+(d.fix?'58':'48')+' 已经从小到大排好。左边留两位，右边留两位，正中间那一位等了 3 分钟。</p><p>遇到偶数个数，就取中间两个的平均数。</p>','','<p>你上次说“把总时间平分给五个人”。今天沿用这个办法，只多一步，先把两组等待时间各自的总数找回来。</p><div class="slip">甲店有 4 位顾客，平均等了 5 分钟。乙店有 6 位，平均等了 10 分钟。把两家合起来，平均每人等多久？</div>'+(d.weighted?'<p>先还原总量，4 × 5 + 6 × 10 = 80 分钟。再平分给 10 个人，平均是 <b>8 分钟</b>。</p>':'')][i])}`
+}
+function study(){
+ const i=d.t;
+ let choices=i===2?[...(!d.fix?[['correct','把 48 更正为 58']]:[]),...(!d.why?[['why','再讲讲极端值']]:[]),['topic3','先学加权平均'],['review','复习一下']]:[...(i===3&&!d.weighted?[['showmath','直接讲给我听']]:[]),['topic2','回到上次的例子'],['source','翻讲义']];
+ return barTop('第 1 章',`<span class="polite">${icon('check')}示例课程</span>${b('toggle',hide?'打开笔记':'收起笔记','lite fullonly','panel')+b('thin',thin?'回到对话':'笔记与讲义','outline switcher','panel')+b('resume','下次打开','outline smhide','review')}`)+`<div class="panes ${hide?'solo':''} ${thin?'one':''}"><section class="reader"><div class="lesson"><div><h1>${topics[i]}</h1><div class="quiet">${desc[i]}</div>${script(i)}</div></div><div class="inputwrap"><div><div class="choices">${choices.slice(0,3).map(([a,t])=>b(a,t)).join('')}</div><div class="composer"><select id="say" aria-label="选择一条演示对话"><option value="">选择一句话继续演示…</option>${choices.map(([a,t])=>`<option value="${a}">${t}</option>`).join('')}<option value="resume">今天先到这儿</option><option value="notes">看看我的笔记</option></select>${b('send','发送','btn','send')}</div></div></div></section>${hide&&!thin?'':rail(i)}</div>`
+}
+function library(){
+ const card=i=>`<article class="tile"><div class="row between"><span class="meta">第 1 章　/　0${i+1}</span><span class="tag">${['用过的方法','老师举例','有我的记录',d.weighted?'老师举例':'相关知识'][i]}</span></div><h3>${topics[i]}</h3><p class="quiet">${desc[i]}</p>${notes(i).filter(([k])=>filter==='all'||filter==='know'&&k==='own'||filter==='ask'&&k==='open'||filter==='ex'&&k==='teacher').map(x=>`<div class="slip"><b class="${x[0]==='open'?'warm':'green'}">${x[1]}</b><p>${x[2]}</p></div>`).join('')}${d.mine[i]?'<div class="quote">'+esc(d.mine[i])+'</div>':''}<div class="row">${b('detail'+i,'打开笔记','outline','panel')+b('topic'+i,'接着学','lite','','next')}</div></article>`;
+ return sheet('个人知识库','同一个知识点里，分开看自己的方法、老师的例子和还想弄懂的事。',`<div class="search mt">${icon('search')}<input id="search" value="${esc(query)}" placeholder="搜知识点、原话或我的补充" aria-label="搜索当前课程"></div><div class="filter">${[['all','全部'],['know','我会用的'],['ask','我的疑问'],['ex','老师讲过的']].map(([a,v])=>b('f_'+a,v,a===filter?'on':'')).join('')}</div><div class="grid" id="cards">${topics.map((t,i)=>({all:true,know:i===0||i===2,ask:i===2,ex:i!==3||d.weighted}[filter])?card(i):'').join('')}</div><div id="empty" class="tile hide">没有匹配项。试试「平均」或清空筛选。</div>`)
+}
+function feedback(){
+ if(d.answer==='total')return '你抓住了关键，赔付需要保留每个人的等待时间。已收进「我会用的方法」。换场景选典型值还可以单独试试。';
+ return '每人按 3 元只备了 15 元。五个人等候时间加起来是 '+(d.fix?70:60)+' 分钟，实际得准备 '+(d.fix?70:60)+' 元。用均值乘人数，才能还原这笔钱。'
+}
+function review(){
+ let count=duration===5?1:duration===10?2:3;
+ const open=d.ignored||d.later;
+ const plan=`<div class="tile tint mt"><div class="row between"><b>今天先看这 ${count} 项</b><small>自定节奏 · 可跳过</small></div><h2>${open?'用你会的方法学加权平均':d.answer==='total'?'同一组数，什么能代表典型值？':'同一组数，换个用途试试'}</h2><p>${open?'上次的问题已收起。先从你会用的“总量平分”开始。':d.answer==='total'?'你已解释过为什么赔付要保留总量，接下来可以看看怎样描述一次普通等待。':'你算过平均数，也问过为什么不能用它代表普通等待。先回顾你自己的例子。'}</p><div class="row">${open?b('topic3','开始学习','btn','','next')+b('restore','恢复原建议','outline'):b('detail2','只看笔记','outline','book')+b(d.answer==='total'?'topic1':'quiz',d.answer==='total'?'回顾中位数':d.answer?'再看解析':'自愿试一题','btn','','next')+b('later','稍后再看','lite')}</div></div>`;
+ const extra=[['找中间的位置','看一遍偶数个值的取法。',1],['把方法串起来','用总量平分，联系两家店合在一起的平均值。',open?0:3]];
+ const question=`<div class="tile mt"><span class="tag">不计分 · 示范选项</span><h2>每等一分钟赔一元</h2><p>五位顾客等了 2、3、3、4、${d.fix?58:48} 分钟。老板按每人 3 元准备全部赔款，够吗？</p>${[['total',good],['middle','可以，典型值是 3。'],['unsure','还不确定，请直接讲。']].filter(([a])=>!d.answer||d.answer===a).map(([a,v])=>d.answer?'<p class="quote">'+v+'</p>':b('answer_'+a,v,'pick')).join('')}${d.answer?`<div class="slip">${feedback()}</div>${b('detail2','看笔记变化','outline','','next')}`:''}${b('review','回到复习安排','lite','back')}</div>`
+ return sheet('复习','可以只翻笔记，也可以自己试试。你随时能换方向。',quiz?question:`<div class="filter">${[5,10,15].map(n=>b('time'+n,n+' 分钟',duration===n?'on':'')).join('')}</div>${plan}${extra.slice(0,count-1).map(([a,t,i],j)=>`<div class="tile mt row"><div class="grow"><b>0${j+2}　${a}</b><p class="quiet">${t}</p></div>${b('topic'+i,'打开','lite','','next')}</div>`).join('')}<div class="tile mt row between"><div><h3>自选范围</h3><p class="quiet">自己挑选知识点，预览一份练习。</p></div>${b('exam','组卷预览','outline','source')}</div>`)
+}
+function examPage(){
+ const qs=['一组人花了 60 分钟，共 5 人。每人平均多久？','数据 2、3、7、10 的中位数是多少？','准备等候赔款和描述普通等候时长，分别依据什么？','两组分别有 3 人和 5 人，人均 6 元和 10 元。合起来平均每人多少元？'];
+ return sheet('组卷预览','这里仅展示选点和题目预览。正式计时、交卷和评分由现有考试模块承担。',`<div class="grid mt"><div class="tile"><h3>选择范围</h3>${topics.map((t,i)=>`<label class="option"><input type="checkbox" value="${i}" class="exam" ${exam.includes(i)?'checked':''}>${t}</label>`).join('')}</div><div class="tile"><h3>${exam.length} 题 · 预计 ${exam.length*2} 分钟</h3>${exam.length?exam.map((i,j)=>`<p>${j+1}. ${qs[i]}</p>`).join(''):'<p>勾选左边的知识点查看题目。</p>'}</div></div><div class="mt">${b('review','返回复习','outline','back')}</div>`)
+}
+function welcome(){
+ return sheet('今天想学点什么？','先看看 Aporis 会如何整理一份样例讲义。样稿不会读取你的文件。',`<div class="grid mt"><article class="tile tint"><span class="label">01　从资料开始</span><h2>描述统计讲义</h2><p>4 页 · 等候时间与分组平均</p>${b('directory','整理样例讲义','btn','source')}</article><article class="tile"><span class="label">02　从一个问题开始</span><h2>平均数代表普通人吗？</h2><p>直接从示例对话进入相关知识点。</p>${b('topic2','打开问题','outline','','next')}</article></div><p class="quiet mt">这是同一门课的两种入口。点上方「重置」可以清空本样稿的操作记录。</p>`)
+}
+function directory(){
+ return sheet('描述统计','第 1 章 · 4 个知识点。任选一项开始，或先看看书页。',`<div class="grid mt">${topics.map((t,i)=>`<article class="tile"><div class="label">0${i+1}　/　讲义 p.${i+1}</div><h3>${t}</h3><p>${desc[i]}</p><p class="quiet">${['基础方法','与均值并列','联系第 1、2 节','沿用第 1 节的总量平分'][i]}</p><div class="row">${b('topic'+i,'学习','btn','','next')+b('read'+i,'看原文','lite','source')}</div></article>`).join('')}</div>`)
+}
+function resume(){
+ return sheet('继续上次的学习','模拟从样稿保存的状态重建页面。无需把同一组数据再输入一遍。',`<article class="tile tint mt"><div class="label">上次停在这里</div><h2>${topics[d.t]}</h2><p>${d.t===2?(d.fix?'你把 48 分钟改成 58，老师重算出 14 和 3。':'你按原始数据算出 12，老师讲了中间那个人为什么更有代表性。'):desc[d.t]}</p><div class="row">${b('study','继续学习','btn','','next')+b('detail'+d.t,'只看笔记','outline','panel')+b('directory','换个知识点','lite')}</div></article><div class="grid mt"><article class="tile"><div class="label">从我会的开始</div><h3>把总时间平分给五个人</h3><p>用相同的办法，试试看两组数据怎么合并。</p>${b('topic3','去学加权平均','lite','','next')}</article><article class="tile"><div class="label">老师的建议</div><h3>${d.later||d.ignored?'本次先跳过等候问题':d.answer==='total'?'回顾典型值的选择':'换个用途，想想怎么赔款'}</h3><p>时间不多也可以只看速查笔记。</p>${b('five','复习 5 分钟','lite','clock')}</article></div>`)
+}
+function settings(){
+ return sheet('偏好与技能','试着切换讲解方式和笔记整理，看看同一段学习记录如何呈现。',`<div class="grid mt"><div class="tile"><h3>讲解偏好</h3><p class="quiet">只对这份样例讲义生效</p>${['生活举例','一行算式'].map(t=>`<label class="option"><input name="style" type="radio" value="${t}" ${d.style===t?'checked':''}>${t}</label>`).join('')}${b('topic2','看讲解','lite','','next')}</div><div class="tile"><h3>个人复习笔记</h3><label class="option"><input id="useSkill" type="checkbox" ${d.skill?'checked':''}>对比演示 · 使用整理技能</label><p class="quiet">输入来自这次问答。保留谁说了什么，分开老师演示和你的方法。</p>${b('detail2','看笔记','lite','','next')}</div></div><div class="tile mt"><h3>输出对照 · ${d.skill?'整理视图':'原始记录'}</h3>${d.skill?notes(2).map(x=>segment(x,2)).join(''):log(2)}</div>`)
+}
+function search(){let n=0;document.querySelectorAll('#cards article').forEach(card=>{const ok=card.textContent.toLowerCase().includes(query.toLowerCase().trim());card.classList.toggle('hide',!ok);if(ok)n++});$('#empty').classList.toggle('hide',n>0)}
+function render(end=false){
+ save();
+ $('#app').innerHTML=nav()+`<main>${({study,lib:library,start:welcome,review,resume,exam:examPage,directory,settings})[page]()}</main>`;
+ if(page==='lib')search();
+ if($('.focusref'))$('.focusref').scrollIntoView({block:'nearest'});
+ if(end&&$('.lesson'))$('.lesson').scrollTop=$('.lesson').scrollHeight;
+ if(editing&&$('#note'))$('#note').focus();
+}
+function go(a){
+ if(a==='send'){const s=$('#say');if(!s.value){s.selectedIndex=1}return go(s.value)}
+ if(a==='saveNote')d.mine[d.t]=$('#note').value.trim();
+ if(editing&&a!=='cancel'&&a!=='saveNote'&&$('#note'))d.mine[d.t]=$('#note').value.trim();
+ editing=a==='edit'; let bottom=false;
+ if(['study','lib','review','settings','start','directory','exam','resume'].includes(a)){
+  page=a;quiz=false;hide=false;thin=false;tab='notes';filter='all';query='';
+  if(a==='resume'&&local)d=load()
+ }
+ if(a==='reset'){d=initial();duration=5;exam=[];chosen='';return go('study')}
+ if(a==='thin'){thin=!thin;hide=false}
+ if(a==='toggle'){hide=!hide;thin=false}
+ if(a==='five'){duration=5;return go('review')}
+ if(/^(topic|detail|read)\d$/.test(a)){d.t=+a.at(-1);page='study';hide=false;thin=!a.startsWith('topic');tab=a.startsWith('read')?'source':'notes';if(!d.seen.includes(d.t))d.seen.push(d.t)}
+ if(a.startsWith('ref_')){chosen=a.slice(4);a='record'}else chosen='';
+ if(['notes','source','record'].includes(a)){page='study';tab=a;hide=false;thin=true}
+ if(a==='why'||a==='correct'||a==='showmath'){d[{why:'why',correct:'fix',showmath:'weighted'}[a]]=true;bottom=true;tab='notes';thin=false;hide=false}
+ if(a==='ignore')d.ignored=!d.ignored;
+ if(a==='later')d.later=true;
+ if(a==='restore'){d.ignored=false;d.later=false}
+ if(a==='quiz')quiz=true;
+ if(a.startsWith('time'))duration=+a.slice(4);
+ if(a.startsWith('f_'))filter=a.slice(2);
+ if(a.startsWith('answer_')&&!d.answer)d.answer=a.slice(7);
+ render(bottom);
+ if(a.startsWith('answer_')&&$('.pad'))$('.pad').scrollTop=$('.pad').scrollHeight;
+}
+document.addEventListener('click',e=>{let x=e.target.closest('[data-a]');if(x)go(x.dataset.a)});
+document.addEventListener('input',e=>{if(e.target.id==='search'){query=e.target.value;search()}});
+document.addEventListener('change',e=>{
+ const el=e.target;
+ if(el.name==='style'){d.style=el.value;save()}
+ if(el.id==='useSkill'){d.skill=el.checked;render()}
+ if(el.classList.contains('exam')){exam=Array.from(document.querySelectorAll('.exam:checked')).map(x=>+x.value);render()}
+});
+render();
+})();
+</script>
+</body>
+</html>

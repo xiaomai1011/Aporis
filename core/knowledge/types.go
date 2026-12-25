@@ -61,8 +61,17 @@ type ExtractedPoint struct {
 	Rubrics []memory.RubricItem
 }
 
+// LessonIntro is optional. A missing suggestion never blocks a usable import.
+// StartTitle is matched against actual extracted points in the desktop UI.
+type LessonIntro struct {
+	Overview   string `json:"overview"`
+	StartTitle string `json:"start_title"`
+	Reason     string `json:"reason"`
+}
+
 // ExtractionResult 是一次抽取的完整产物。
 type ExtractionResult struct {
+	Intro         LessonIntro
 	Subject       string
 	Source        memory.Source
 	Points        []ExtractedPoint

@@ -1,12 +1,21 @@
 package pedagogy
 
 import (
+	"context"
+	"time"
+
 	hctx "github.com/xiaomai1011/Aporis/core/context"
 	"github.com/xiaomai1011/Aporis/core/grounding"
 	"github.com/xiaomai1011/Aporis/core/guardrail"
 	"github.com/xiaomai1011/Aporis/core/llm"
 	"github.com/xiaomai1011/Aporis/core/memory"
 )
+
+// ChapterTargetExpander 按章节懒展开粗粒度学习目标。
+// 使用接口而不是具体实现，避免 pedagogy 与知识抽取层形成循环依赖。
+type ChapterTargetExpander interface {
+	ExpandChapterTargets(ctx context.Context, sourceID, chapter string) ([]memory.LearningTarget, error)
+}
 
 // TutorConfig 配置教学编排器。
 type TutorConfig struct {
@@ -17,10 +26,14 @@ type TutorConfig struct {
 	Grounder             *grounding.Grounder
 	AgentSpec            string
 	StyleDirectives      string
+	HintStyleOnly        bool
 	WeaknessNoteTemplate string
 	NotesDir             string
 	Budget               hctx.Budget
 	PassThreshold        float64
+	PageFetcher          grounding.PageFetcher
+	Now                  func() time.Time
+	TargetExpander       ChapterTargetExpander
 }
 
 // StepTrace 汇总单步教学动作的执行轨迹，供「Harness 透视」消费。
@@ -116,13 +129,15 @@ type GiveUpResult struct {
 
 // FreeAskRequest 是自由追问请求；Excerpt 可选，缺省时基于当前资料切片与多轮历史自由对话。
 type FreeAskRequest struct {
-	SessionID       string
-	SourceID        string
-	Excerpt         string
-	Question        string
-	History         []hctx.Turn
-	EnableWebSearch bool
-	OnChunk         llm.StreamCallback
+	SessionID         string
+	SourceID          string
+	Excerpt           string
+	Question          string
+	History           []hctx.Turn
+	EnableWebSearch   bool
+	SearchQuery       string // Public terms only. Never fall back to the student question.
+	SearchUnavailable bool
+	OnChunk           llm.StreamCallback
 	// ActiveQuestion 是当前正在闯关的考题，仅用于防套标准答案的温和提醒。
 	ActiveQuestion string
 }

@@ -7,57 +7,52 @@ import (
 	"github.com/xiaomai1011/Aporis/core/memory"
 )
 
-// aporisTheme 返回 Aporis 桌面端的主题。
-//
-// 深色模式是默认外观：以 ui.DarkTheme() 为底，换成对标 Lody / Linear 的中性炭黑层级
-// （背景 < 侧栏 < 悬停 < 按下），不带蓝调的深邃灰让主对话画布最安静、侧栏次之。
-// 强调色用靛蓝 #5B63F6 配纯白文字，对比度约 4.6:1，主按钮在深色下不再发暗。
-// 浅色模式以 ui.LightTheme() 为底，换成清爽纸白层级：纯白画布 + 极浅灰侧栏。
+// Warm paper in daylight, slate in dark mode.
 func aporisTheme(dark bool) *ui.Theme {
 	if !dark {
 		t := ui.LightTheme()
-		t.Background = ui.Hex("#FFFFFF")
-		t.Surface = ui.Hex("#F6F7F9")
-		t.SurfaceHover = ui.Hex("#ECEEF2")
-		t.SurfacePressed = ui.Hex("#E3E6EE")
-		t.Border = ui.Hex("#E5E7EB")
-		t.Text = ui.Hex("#111318")
-		t.TextMuted = ui.Hex("#6B7280")
-		t.Accent = ui.Hex("#4F46E5")
-		t.AccentHover = ui.Hex("#4338CA")
-		t.AccentPressed = ui.Hex("#3730A3")
+		t.Background = ui.Hex("#FAF8F4")
+		t.Surface = ui.Hex("#F2EFE9")
+		t.SurfaceHover = ui.Hex("#E8E3DA")
+		t.SurfacePressed = ui.Hex("#DED8CC")
+		t.Border = ui.Hex("#E3DDD3")
+		t.Text = ui.Hex("#1E212B")
+		t.TextMuted = ui.Hex("#656B7A")
+		t.Accent = ui.Hex("#4E46D8")
+		t.AccentHover = ui.Hex("#423AC4")
+		t.AccentPressed = ui.Hex("#3730AC")
 		t.AccentText = ui.Hex("#FFFFFF")
-		t.InactiveAccent = ui.Hex("#4338CA")
-		t.Success = ui.Hex("#16A34A")
-		t.Warning = ui.Hex("#D97706")
-		t.Danger = ui.Hex("#DC2626")
-		t.Selection = ui.RGBA(79, 70, 229, 0.22)
-		t.Focus = ui.RGBA(79, 70, 229, 0.55)
-		t.Scrollbar = ui.RGBA(0, 0, 0, 0.30)
+		t.InactiveAccent = ui.Hex("#645CE0")
+		t.Success = ui.Hex("#1F8A5B")
+		t.Warning = ui.Hex("#C47418")
+		t.Danger = ui.Hex("#C93B3B")
+		t.Selection = ui.RGBA(78, 70, 216, 0.18)
+		t.Focus = ui.RGBA(78, 70, 216, 0.50)
+		t.Scrollbar = ui.RGBA(30, 33, 43, 0.22)
 		t.Radius = 10
 		t.FontSize = 14
 		return t
 	}
 
 	t := ui.DarkTheme()
-	t.Background = ui.Hex("#0E0F12")
-	t.Surface = ui.Hex("#141519")
-	t.SurfaceHover = ui.Hex("#1C1E24")
-	t.SurfacePressed = ui.Hex("#23262E")
-	t.Border = ui.Hex("#23262F")
-	t.Text = ui.Hex("#ECEEF2")
-	t.TextMuted = ui.Hex("#888E9B")
-	t.Accent = ui.Hex("#5B63F6")
-	t.AccentHover = ui.Hex("#6E76FA")
-	t.AccentPressed = ui.Hex("#4B52DF")
+	t.Background = ui.Hex("#111620")
+	t.Surface = ui.Hex("#171D2B")
+	t.SurfaceHover = ui.Hex("#20283A")
+	t.SurfacePressed = ui.Hex("#283248")
+	t.Border = ui.Hex("#252E42")
+	t.Text = ui.Hex("#E9EEF7")
+	t.TextMuted = ui.Hex("#8D99B0")
+	t.Accent = ui.Hex("#6661EB")
+	t.AccentHover = ui.Hex("#7974F2")
+	t.AccentPressed = ui.Hex("#544FD8")
 	t.AccentText = ui.Hex("#FFFFFF")
-	t.InactiveAccent = ui.Hex("#4B52DF")
-	t.Success = ui.Hex("#22C55E")
-	t.Warning = ui.Hex("#F59E0B")
-	t.Danger = ui.Hex("#EF4444")
-	t.Selection = ui.RGBA(91, 99, 246, 0.36)
-	t.Focus = ui.RGBA(110, 118, 250, 0.65)
-	t.Scrollbar = ui.RGBA(255, 255, 255, 0.24)
+	t.InactiveAccent = ui.Hex("#544FD8")
+	t.Success = ui.Hex("#34B97E")
+	t.Warning = ui.Hex("#E59A38")
+	t.Danger = ui.Hex("#E55C5C")
+	t.Selection = ui.RGBA(102, 97, 235, 0.34)
+	t.Focus = ui.RGBA(121, 116, 242, 0.62)
+	t.Scrollbar = ui.RGBA(233, 238, 247, 0.22)
 	t.Radius = 10
 	t.FontSize = 14
 	return t
@@ -152,4 +147,12 @@ func aporisSourceTypeLabel(sourceType string) string {
 	default:
 		return "资料"
 	}
+}
+
+// Small labels need more contrast than a filled primary button.
+func learningAccent(t *ui.Theme, dark bool) ui.Color {
+	if dark {
+		return ui.Hex("#B1ACFF")
+	}
+	return t.Accent
 }

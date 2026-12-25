@@ -100,14 +100,47 @@ func (s *Store) SaveSource(src Source) (Source, error) {
 	return src, err
 }
 
-// DeleteSource 在单个事务内删除指定资料及其速查卡、FTS5 索引、会话与事件；
-// 依赖外键级联清理 chunks、knowledge_points、rubric_items 与 weaknesses。
+// DeleteSource 在单个事务内删除指定资料及其速查卡、FTS5 索引、会话、活动与事件；
+// 依赖外键级联清理 chunks、knowledge_points、rubric_items、weaknesses、learning_targets、
+// activity_items 与 attempts，并显式清理无外键的追溯表。
 func (s *Store) DeleteSource(id string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+
+	activitySet := `SELECT id FROM activities WHERE source_id = ? OR session_id IN (SELECT id FROM sessions WHERE source_id = ?)`
+	itemSet := `SELECT ai.id FROM activity_items ai WHERE ai.activity_id IN (` + activitySet + `)`
+	attemptSet := `SELECT at.id FROM attempts at WHERE at.activity_id IN (` + activitySet + `)`
+	targetSet := `SELECT id FROM learning_targets WHERE source_id = ?`
+	kpSet := `SELECT id FROM knowledge_points WHERE source_id = ?`
+	sessionSet := `SELECT id FROM sessions WHERE source_id = ?`
+
+	if _, err := tx.Exec(`DELETE FROM grounding_records WHERE session_id IN (`+sessionSet+`) OR activity_id IN (`+activitySet+`) OR item_id IN (`+itemSet+`)`,
+		id, id, id, id, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM grade_appeals WHERE activity_id IN (`+activitySet+`) OR item_id IN (`+itemSet+`) OR attempt_id IN (`+attemptSet+`)`,
+		id, id, id, id, id, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM help_events WHERE session_id IN (`+sessionSet+`) OR activity_id IN (`+activitySet+`) OR item_id IN (`+itemSet+`) OR target_id IN (`+targetSet+`)`,
+		id, id, id, id, id, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM target_evidence WHERE kp_id IN (`+kpSet+`) OR target_id IN (`+targetSet+`) OR activity_id IN (`+activitySet+`) OR item_id IN (`+itemSet+`) OR attempt_id IN (`+attemptSet+`)`,
+		id, id, id, id, id, id, id, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM error_hypotheses WHERE kp_id IN (`+kpSet+`) OR target_id IN (`+targetSet+`) OR activity_id IN (`+activitySet+`) OR item_id IN (`+itemSet+`) OR source_attempt_id IN (`+attemptSet+`)`,
+		id, id, id, id, id, id, id, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM activities WHERE id IN (`+activitySet+`)`, id, id); err != nil {
+		return err
+	}
+
 	if _, err := tx.Exec(`DELETE FROM quickref_fts WHERE card_id IN (SELECT id FROM quickref_cards WHERE source_id = ?)`, id); err != nil {
 		return err
 	}
@@ -426,16 +459,19 @@ func (s *Store) UpdateSessionWeaknessDocPath(sessionID, docPath string) error {
 	return requireRow(res, "会话", sessionID)
 }
 
-const weaknessCols = `id, kp_id, session_id, source_id, subject, title, reason, hint_level_used, gave_up, status, resolved_session_id, notes, created_at, updated_at, resolved_at`
+const weaknessCols = `id, kp_id, session_id, source_id, subject, title, reason, hint_level_used, gave_up, status, resolved_session_id, notes, created_at, updated_at, resolved_at, target_id, target_semantic_version, hypothesis_id, source_attempt_id, next_verify_goal, retest_binding_token, personal_archived`
 
 func scanWeakness(sc rowScanner) (Weakness, error) {
 	var w Weakness
 	var status, created, updated string
-	var gaveUp int
+	var gaveUp, personalArchived int
 	var resolvedAt sql.NullString
 	err := sc.Scan(&w.ID, &w.KPID, &w.SessionID, &w.SourceID, &w.Subject, &w.Title, &w.Reason,
-		&w.HintLevelUsed, &gaveUp, &status, &w.ResolvedSessionID, &w.Notes, &created, &updated, &resolvedAt)
+		&w.HintLevelUsed, &gaveUp, &status, &w.ResolvedSessionID, &w.Notes, &created, &updated, &resolvedAt,
+		&w.TargetID, &w.TargetSemanticVersion, &w.HypothesisID, &w.SourceAttemptID, &w.NextVerifyGoal,
+		&w.RetestBindingToken, &personalArchived)
 	w.GaveUp, w.Status = gaveUp != 0, WeaknessStatus(status)
+	w.PersonalArchived = personalArchived != 0
 	w.CreatedAt, w.UpdatedAt = parseTime(created), parseTime(updated)
 	if resolvedAt.Valid && resolvedAt.String != "" {
 		t := parseTime(resolvedAt.String)
@@ -453,10 +489,14 @@ func (s *Store) RecordWeakness(w Weakness) (Weakness, error) {
 	if w.Status == "" {
 		w.Status = WeaknessActive
 	}
+	if w.TargetSemanticVersion <= 0 {
+		w.TargetSemanticVersion = 1
+	}
 	w.CreatedAt, w.UpdatedAt = now, now
-	_, err := s.db.Exec(`INSERT INTO weaknesses (`+weaknessCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	_, err := s.db.Exec(`INSERT INTO weaknesses (`+weaknessCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		w.ID, w.KPID, w.SessionID, w.SourceID, w.Subject, w.Title, w.Reason, w.HintLevelUsed,
-		boolToInt(w.GaveUp), string(w.Status), w.ResolvedSessionID, w.Notes, formatTime(w.CreatedAt), formatTime(w.UpdatedAt), "")
+		boolToInt(w.GaveUp), string(w.Status), w.ResolvedSessionID, w.Notes, formatTime(w.CreatedAt), formatTime(w.UpdatedAt), "",
+		w.TargetID, w.TargetSemanticVersion, w.HypothesisID, w.SourceAttemptID, w.NextVerifyGoal, w.RetestBindingToken, boolToInt(w.PersonalArchived))
 	return w, err
 }
 
@@ -484,6 +524,18 @@ func (s *Store) ListWeaknesses(f WeaknessFilter) ([]Weakness, error) {
 	}
 	if f.Status != "" {
 		where, args = append(where, "status = ?"), append(args, string(f.Status))
+	}
+	if f.TargetID != "" {
+		where, args = append(where, "target_id = ?"), append(args, f.TargetID)
+	}
+	if f.SourceAttemptID != "" {
+		where, args = append(where, "source_attempt_id = ?"), append(args, f.SourceAttemptID)
+	}
+	if f.HypothesisID != "" {
+		where, args = append(where, "hypothesis_id = ?"), append(args, f.HypothesisID)
+	}
+	if f.RetestBindingToken != "" {
+		where, args = append(where, "retest_binding_token = ?"), append(args, f.RetestBindingToken)
 	}
 	q, args := joinWhere(`SELECT `+weaknessCols+` FROM weaknesses`, where, args)
 	q += ` ORDER BY created_at ASC, id ASC`

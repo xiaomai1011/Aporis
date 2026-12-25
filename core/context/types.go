@@ -115,7 +115,9 @@ type AssembleInput struct {
 	RelatedWeaknesses []memory.Weakness
 	History           []Turn
 	CurrentUserTurn   Turn
-	Budget            Budget
+	// PreserveCurrentUser 为 true 时，当前学生原话优先于所有其他分区，永不截断。
+	PreserveCurrentUser bool
+	Budget              Budget
 }
 
 // SectionReport 描述单个分区的纳入/丢弃/截断统计。

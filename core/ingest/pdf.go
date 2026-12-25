@@ -120,6 +120,18 @@ func extractPageTextWithStats(page pdf.Page) (string, pdfPageStats, error) {
 	if raw := glyphPageText(page); raw != "" {
 		stats := analyzePDFText(raw)
 		if text := cleanPDFText(raw); text != "" {
+			// 部分双字节字体在按字形解码时会多出 U+FFFD，且零字宽
+			// 会让同一行中文按微小的负字距倒排。按完整文本段解码再比较。
+			if stats.replacementRunes > 0 {
+				if alt, ok := recoverPDFRows(page, text); ok {
+					return alt, analyzePDFText(alt), nil
+				}
+			}
+			if stats.suspicious() {
+				if alt, ok := recoverMappedText(page); ok {
+					return alt, analyzePDFText(alt), nil
+				}
+			}
 			return text, stats, nil
 		}
 	}
@@ -144,6 +156,37 @@ func extractPageTextWithStats(page pdf.Page) (string, pdfPageStats, error) {
 	}
 	stats := analyzePDFText(text)
 	return cleanPDFText(text), stats, nil
+}
+
+// 行解码只是修复选项，遇到损坏的内容流仍返回可用的字形结果。
+func recoverPDFRows(page pdf.Page, original string) (string, bool) {
+	defer func() { _ = recover() }()
+	rows, err := page.GetTextByRow()
+	if err != nil || isDegenerateRows(rows) {
+		return "", false
+	}
+	alt := rowsToTextOrdered(rows, detectAscendingRowOrder(page))
+	if !preferPDFRows(original, alt) {
+		return "", false
+	}
+	return cleanPDFText(alt), true
+}
+
+func preferPDFRows(original, alt string) bool {
+	// 不用明显缺字或以控制字符替代乱码的候选文本。
+	content := func(s string) int {
+		n := 0
+		for _, r := range s {
+			if r != utf8.RuneError && !unicode.IsSpace(r) && !isPDFControlRune(r) {
+				n++
+			}
+		}
+		return n
+	}
+	a, b := analyzePDFText(original), analyzePDFText(alt)
+	n := content(alt)
+	return b.replacementRunes < a.replacementRunes && b.controlRunes <= a.controlRunes &&
+		n > 0 && n*10 >= content(original)*9
 }
 
 // isDegenerateRows 检测类似 2405.00302 的退化单行：仅 1 行、Position==0 且内容超长。

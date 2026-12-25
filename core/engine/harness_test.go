@@ -301,7 +301,7 @@ func TestHarnessGrounderPassthroughAndTraceFormat(t *testing.T) {
 	ctx := context.Background()
 
 	res, err := h.FreeAsk(ctx, pedagogy.FreeAskRequest{
-		SessionID: "s1", Question: "TCP 为什么需要三次握手？", EnableWebSearch: true,
+		SessionID: "s1", Question: "TCP 为什么需要三次握手？", EnableWebSearch: true, SearchQuery: "TCP 三次握手",
 	})
 	if err != nil {
 		t.Fatalf("FreeAsk: %v", err)
@@ -342,7 +342,7 @@ func TestHarnessGrounderPassthroughAndTraceFormat(t *testing.T) {
 		t.Fatalf("NewHarness auto grounding: %v", err)
 	}
 	defer h2.Close()
-	res2, err := h2.FreeAsk(ctx, pedagogy.FreeAskRequest{Question: "测试自动装配", EnableWebSearch: true})
+	res2, err := h2.FreeAsk(ctx, pedagogy.FreeAskRequest{Question: "测试自动装配", EnableWebSearch: true, SearchQuery: "测试自动装配"})
 	if err != nil || res2.Reply != "ok" || res2.Trace.Grounding == nil {
 		t.Fatalf("auto grounding FreeAsk failed: %+v err=%v", res2, err)
 	}
@@ -490,9 +490,9 @@ func TestHarnessWeaknessTemplateAndQuickRefGrounding(t *testing.T) {
 	defer h.Close()
 	ctx := context.Background()
 
-	// 短资料导入：Config.Grounder 自动注入，速查卡追加网页引用且保留 URL。
+	// 短资料显式 always 查证：Config.Grounder 自动注入，速查卡追加网页引用且保留 URL。
 	outcome, err := h.ImportBytes(ctx, "net.md", []byte(harnessTestMarkdown),
-		ingest.Options{}, knowledge.ExtractOptions{MaxPoints: 4, MinRubricPerPoint: 2, MaxRubricPerPoint: 4})
+		ingest.Options{}, knowledge.ExtractOptions{MaxPoints: 4, MinRubricPerPoint: 2, MaxRubricPerPoint: 4, WebGroundingMode: "always"})
 	if err != nil {
 		t.Fatalf("ImportBytes: %v", err)
 	}

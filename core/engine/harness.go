@@ -29,6 +29,7 @@ type Config struct {
 	AgentSpecPath        string
 	AgentSpec            string
 	StyleDirectives      string
+	HintStyleOnly        bool
 	WeaknessNoteTemplate string
 	NotesDir             string
 	GuardConfig          *guardrail.Config
@@ -36,6 +37,9 @@ type Config struct {
 	Grounder             *grounding.Grounder
 	Budget               hctx.Budget
 	PassThreshold        float64
+	PageFetcher          grounding.PageFetcher
+	Now                  func() time.Time
+	AutoBuildTargets     *bool
 }
 
 // Trace 是请求级「Harness 透视」记录。
@@ -52,17 +56,20 @@ type ImportOutcome struct {
 	Ingest       *ingest.Result
 	Extraction   *knowledge.ExtractionResult
 	QuickRefDocs []string
+	Outline      *knowledge.OutlineResult
 }
 
 // Harness 统一装配导入、抽取、教学编排与只读查询，供桌面端与 CLI 共用。
 type Harness struct {
-	store      *memory.Store
-	ownedStore bool
-	tutor      *pedagogy.Tutor
-	extractor  *knowledge.Extractor
-	agentSpec  string
-	notesDir   string
-	grounder   *grounding.Grounder
+	store            *memory.Store
+	ownedStore       bool
+	tutor            *pedagogy.Tutor
+	extractor        *knowledge.Extractor
+	agentSpec        string
+	notesDir         string
+	grounder         *grounding.Grounder
+	now              func() time.Time
+	autoBuildTargets bool
 
 	mu     sync.Mutex
 	traces []Trace
@@ -73,7 +80,20 @@ func NewHarness(cfg Config) (*Harness, error) {
 	if cfg.Provider == nil {
 		return nil, errors.New("Harness 缺少模型供应商 Provider")
 	}
-	h := &Harness{agentSpec: strings.TrimSpace(cfg.AgentSpec), notesDir: strings.TrimSpace(cfg.NotesDir)}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	autoBuildTargets := true
+	if cfg.AutoBuildTargets != nil {
+		autoBuildTargets = *cfg.AutoBuildTargets
+	}
+	h := &Harness{
+		agentSpec:        strings.TrimSpace(cfg.AgentSpec),
+		notesDir:         strings.TrimSpace(cfg.NotesDir),
+		now:              now,
+		autoBuildTargets: autoBuildTargets,
+	}
 
 	if cfg.Store != nil {
 		h.store = cfg.Store
@@ -112,6 +132,11 @@ func NewHarness(cfg Config) (*Harness, error) {
 	if grounder == nil && cfg.Grounding.Enabled {
 		grounder = grounding.NewGrounder(cfg.Grounding, nil)
 	}
+	pageFetcher := cfg.PageFetcher
+	if pageFetcher == nil {
+		pageFetcher = &grounding.HTTPPageFetcher{}
+	}
+	h.extractor = knowledge.NewExtractor(cfg.Provider)
 
 	tutor, err := pedagogy.NewTutor(pedagogy.TutorConfig{
 		Provider:             cfg.Provider,
@@ -121,10 +146,18 @@ func NewHarness(cfg Config) (*Harness, error) {
 		Grounder:             grounder,
 		AgentSpec:            h.agentSpec,
 		StyleDirectives:      cfg.StyleDirectives,
+		HintStyleOnly:        cfg.HintStyleOnly,
 		WeaknessNoteTemplate: cfg.WeaknessNoteTemplate,
 		NotesDir:             h.notesDir,
 		Budget:               cfg.Budget,
 		PassThreshold:        cfg.PassThreshold,
+		PageFetcher:          pageFetcher,
+		Now:                  now,
+		TargetExpander: &harnessChapterTargetExpander{
+			extractor: h.extractor,
+			store:     h.store,
+			opts:      knowledge.TargetExpandOptions{AgentSpec: h.agentSpec},
+		},
 	})
 	if err != nil {
 		h.cleanupOwned()
@@ -132,7 +165,6 @@ func NewHarness(cfg Config) (*Harness, error) {
 	}
 	h.tutor = tutor
 	h.grounder = grounder
-	h.extractor = knowledge.NewExtractor(cfg.Provider)
 	return h, nil
 }
 
@@ -167,6 +199,18 @@ func (h *Harness) finishImport(ctx context.Context, in *ingest.Result, opts know
 		return out, err
 	}
 	out.Extraction = extraction
+	if h.autoBuildTargets {
+		outline, outlineErr := h.buildOutlineAfterImport(ctx, extraction)
+		if outlineErr != nil {
+			fallback := h.fallbackOutlineAfterImport(extraction, outlineErr)
+			out.Outline = fallback
+			if fallback != nil {
+				extraction.Warnings = append(extraction.Warnings, fallback.Warnings...)
+			}
+		} else {
+			out.Outline = outline
+		}
+	}
 	if h.notesDir != "" {
 		for _, card := range extraction.QuickRefCards {
 			path, err := h.store.ExportQuickRefDoc(h.notesDir, card)
@@ -177,6 +221,76 @@ func (h *Harness) finishImport(ctx context.Context, in *ingest.Result, opts know
 		}
 	}
 	return out, nil
+}
+
+func (h *Harness) buildOutlineAfterImport(
+	ctx context.Context,
+	extraction *knowledge.ExtractionResult,
+) (*knowledge.OutlineResult, error) {
+	if extraction == nil {
+		return nil, errors.New("缺少已抽取资料，无法构建目标大纲")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	chunks, err := h.store.ListChunks(extraction.Source.ID)
+	if err != nil {
+		return nil, fmt.Errorf("读取已导入资料切片失败: %w", err)
+	}
+	return h.extractor.BuildSourceOutline(ctx, h.store, extraction.Source, chunks, knowledge.TargetExpandOptions{
+		AgentSpec: h.agentSpec,
+	})
+}
+
+func (h *Harness) fallbackOutlineAfterImport(
+	extraction *knowledge.ExtractionResult,
+	cause error,
+) *knowledge.OutlineResult {
+	if extraction == nil {
+		return nil
+	}
+	outline := &knowledge.OutlineResult{
+		Source: extraction.Source,
+		Warnings: []string{
+			fmt.Sprintf("自动构建目标大纲失败，已降级为知识点级最小目标: %v", cause),
+		},
+	}
+	for i := range extraction.Points {
+		kp := extraction.Points[i].Point
+		existing, listErr := h.store.ListLearningTargets(memory.TargetFilter{
+			SourceID: kp.SourceID,
+			KPID:     kp.ID,
+		})
+		if listErr == nil && len(existing) > 0 {
+			outline.Targets = append(outline.Targets, existing...)
+			continue
+		}
+		actionGoal := strings.TrimSpace(kp.Summary)
+		if actionGoal == "" {
+			actionGoal = strings.TrimSpace(kp.Title)
+		}
+		target, saveErr := h.store.SaveLearningTarget(memory.LearningTarget{
+			KPID:           kp.ID,
+			SourceID:       kp.SourceID,
+			Subject:        kp.Subject,
+			Title:          kp.Title,
+			ActionGoal:     actionGoal,
+			Conditions:     []string{},
+			SourceLocator:  kp.SourceLocator,
+			OriginTag:      memory.OriginTagExtracted,
+			ExpansionState: memory.ExpansionExpanded,
+			Status:         memory.TargetActive,
+		})
+		if saveErr != nil {
+			outline.Warnings = append(outline.Warnings, fmt.Sprintf("保存降级学习目标「%s」失败: %v", kp.Title, saveErr))
+			continue
+		}
+		outline.Targets = append(outline.Targets, target)
+	}
+	if len(outline.Targets) > 0 {
+		outline.Warnings = append(outline.Warnings, "已由已抽取知识点生成最小学习目标并继续导入")
+	}
+	return outline
 }
 
 // ImportFile 导入本地文件并抽取考点、Rubric 与速查卡。
@@ -225,7 +339,7 @@ func (h *Harness) StartStudySession(sourceID, title string) (memory.Session, err
 }
 
 func (h *Harness) recordTrace(sessionID, kpID string, step pedagogy.StepTrace, summary string) {
-	tr := Trace{Timestamp: time.Now().UTC(), SessionID: sessionID, KPID: kpID, Step: step, Summary: summary}
+	tr := Trace{Timestamp: h.now().UTC(), SessionID: sessionID, KPID: kpID, Step: step, Summary: summary}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.traces = append(h.traces, tr)

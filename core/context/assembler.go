@@ -169,35 +169,70 @@ func (a *Assembler) Assemble(in AssembleInput) (AssembledContext, error) {
 	userOriginal := turnText(in.CurrentUserTurn)
 	p1Texts := [3]string{in.AgentSpec, in.SystemDirectives, userOriginal}
 	p1Caps := [3]int{budget.AgentSpecMaxTokens, budget.DirectivesMaxTokens, budget.MaxTotalTokens}
-	sepResTok, sepResBytes := 0, 0
-	if in.AgentSpec != "" && in.SystemDirectives != "" {
-		sepResTok = est.Estimate("\n\n")
-		sepResBytes = 2
-	}
-	desired := make([]int, 3)
-	for i, text := range p1Texts {
-		d := est.Estimate(text)
-		if d > p1Caps[i] {
-			d = p1Caps[i]
-		}
-		desired[i] = max(0, d)
-	}
-	allowances := fairAllocate(desired, max(0, budget.MaxTotalTokens-sepResTok))
 	var finals [3]string
-	for i, text := range p1Texts {
-		if text != "" {
-			finals[i], _, _, _ = truncateToBudget(text, allowances[i], -1, est)
+	if in.PreserveCurrentUser {
+		// 当前学生原话完整占用预算，剩余预算才公平分配给 AgentSpec 与 SystemDirectives。
+		finals[2] = userOriginal
+		sepResTok, sepResBytes := 0, 0
+		if in.AgentSpec != "" && in.SystemDirectives != "" {
+			sepResTok = est.Estimate("\n\n")
+			sepResBytes = 2
 		}
-	}
-	if tr.byteLimited {
-		desiredBytes := make([]int, 3)
-		for i := range finals {
-			desiredBytes[i] = len(finals[i])
+		desired := make([]int, 2)
+		for i := range desired {
+			d := est.Estimate(p1Texts[i])
+			if d > p1Caps[i] {
+				d = p1Caps[i]
+			}
+			desired[i] = max(0, d)
 		}
-		byteAllow := fairAllocate(desiredBytes, max(0, budget.MaxTotalBytes-sepResBytes))
-		for i := range finals {
-			if finals[i] != "" {
-				finals[i], _, _, _ = truncateToBudget(finals[i], allowances[i], byteAllow[i], est)
+		remainingTok := max(0, budget.MaxTotalTokens-est.Estimate(userOriginal)-sepResTok)
+		allowances := fairAllocate(desired, remainingTok)
+		for i := range desired {
+			if p1Texts[i] != "" {
+				finals[i], _, _, _ = truncateToBudget(p1Texts[i], allowances[i], -1, est)
+			}
+		}
+		if tr.byteLimited {
+			desiredBytes := [2]int{len(finals[0]), len(finals[1])}
+			remainingBytes := max(0, budget.MaxTotalBytes-len(userOriginal)-sepResBytes)
+			byteAllow := fairAllocate(desiredBytes[:], remainingBytes)
+			for i := range desired {
+				if finals[i] != "" {
+					finals[i], _, _, _ = truncateToBudget(finals[i], allowances[i], byteAllow[i], est)
+				}
+			}
+		}
+	} else {
+		sepResTok, sepResBytes := 0, 0
+		if in.AgentSpec != "" && in.SystemDirectives != "" {
+			sepResTok = est.Estimate("\n\n")
+			sepResBytes = 2
+		}
+		desired := make([]int, 3)
+		for i, text := range p1Texts {
+			d := est.Estimate(text)
+			if d > p1Caps[i] {
+				d = p1Caps[i]
+			}
+			desired[i] = max(0, d)
+		}
+		allowances := fairAllocate(desired, max(0, budget.MaxTotalTokens-sepResTok))
+		for i, text := range p1Texts {
+			if text != "" {
+				finals[i], _, _, _ = truncateToBudget(text, allowances[i], -1, est)
+			}
+		}
+		if tr.byteLimited {
+			desiredBytes := make([]int, 3)
+			for i := range finals {
+				desiredBytes[i] = len(finals[i])
+			}
+			byteAllow := fairAllocate(desiredBytes, max(0, budget.MaxTotalBytes-sepResBytes))
+			for i := range finals {
+				if finals[i] != "" {
+					finals[i], _, _, _ = truncateToBudget(finals[i], allowances[i], byteAllow[i], est)
+				}
 			}
 		}
 	}

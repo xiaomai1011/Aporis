@@ -1,8 +1,10 @@
-# plugins/
+# 示例插件
 
-本目录用于存放**官方内置特色策略配置包**与**社区插件**。
+每个子目录都包含独立的 `go.mod`、`plugin.yaml` 和 `main.go`。复制示例时保留整个目录。
 
-- 每个插件使用独立子目录，附带清晰说明，便于按需启用与审计。
-- 插件通过 `core/plugin` 提供的接口参与学习流程（如提示策略、评估规则、导入格式扩展）。
-- 用户本机的外部插件建议放在用户数据目录，不提交到本仓库。
-- 插件接口与清单格式将在后续阶段补充；当前仅预留目录与约定。
+| 示例 | 类型 | 功能 |
+| --- | --- | --- |
+| [powercontext-bridge](powercontext-bridge/) | `memory_sync` | 将活跃盲区和速查卡同步到本机 PowerContext 服务。服务不可达时写入本地 JSON 快照。 |
+| [anki-tsv-exporter](anki-tsv-exporter/) | `exporter` | 将速查卡和盲区导出为可导入 Anki 的 TSV 文件。 |
+
+个人插件建议放到用户配置目录的 `plugins/` 下。清单、权限、发现路径、调用示例和超时限制统一见[插件开发契约](../docs/plugin_protocol.md)。

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -92,6 +93,9 @@ func (m *memorySecretStore) Delete(key string) error {
 
 // AppConfig 是 Aporis 桌面端的持久化配置；不包含任何 API Key 字段。
 type AppConfig struct {
+	ReviewAfter         map[string]string `json:"review_after,omitempty"`
+	CourseNames         map[string]string `json:"course_names,omitempty"`
+	StudyPreferences    string            `json:"study_preferences,omitempty"`
 	ProviderMode        string            `json:"provider_mode"`
 	BaseURL             string            `json:"base_url"`
 	Model               string            `json:"model"`
@@ -228,6 +232,8 @@ func LoadAppConfig(configDir string) (AppConfig, error) {
 		}
 		return cfg, fmt.Errorf("读取配置文件 %q 失败: %w", path, err)
 	}
+	// Windows 编辑器可能在 UTF-8 文件头写入 BOM。只跳过开头的一个，保留字段内容。
+	data = bytes.TrimPrefix(data, []byte("\ufeff"))
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return cfg, fmt.Errorf("解析配置文件 %q 失败: %w", path, err)

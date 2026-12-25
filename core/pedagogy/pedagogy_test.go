@@ -479,7 +479,7 @@ func TestFreeAskWithGrounding(t *testing.T) {
 		f.tutor.cfg.Grounder = grounding.NewGrounder(grounding.Config{Enabled: true, Provider: "stub", MaxResults: 3}, searcher)
 		res, err := f.tutor.FreeAsk(context.Background(), FreeAskRequest{
 			SessionID: f.sessionID, SourceID: f.sourceID, Excerpt: "海拔越高，大气压越低，水的沸点随之降低。",
-			Question: "水的沸点与气压是什么关系？", EnableWebSearch: true,
+			Question: "水的沸点与气压是什么关系？", EnableWebSearch: true, SearchQuery: "沸点 气压",
 			ActiveQuestion: "1. 为什么高原上水烧不开？",
 		})
 		if err != nil {
@@ -516,7 +516,7 @@ func TestFreeAskWithGrounding(t *testing.T) {
 		f := setup(t, llm.MockReply{Content: "即使联网失败也能基于原文回答。"})
 		f.tutor.cfg.Grounder = grounding.NewGrounder(grounding.Config{Enabled: true, Provider: "stub", MaxResults: 3}, searcher)
 		res, err := f.tutor.FreeAsk(context.Background(), FreeAskRequest{
-			SessionID: f.sessionID, SourceID: f.sourceID, Question: "解释一下气压与沸点", EnableWebSearch: true,
+			SessionID: f.sessionID, SourceID: f.sourceID, Question: "解释一下气压与沸点", EnableWebSearch: true, SearchQuery: "气压 沸点",
 		})
 		if err != nil {
 			t.Fatalf("FreeAsk should not fail on grounding error: %v", err)
@@ -684,10 +684,17 @@ func TestManualSetStatus(t *testing.T) {
 	ctx := context.Background()
 	w, err := f.store.RecordWeakness(memory.Weakness{
 		KPID: f.kpID, SessionID: f.sessionID, SourceID: f.sourceID, Subject: "物理",
-		Title: "气压与沸点", Reason: "used_hint_L1", HintLevelUsed: 1,
+		Title: "气压与沸点", Reason: "used_hint_L1", HintLevelUsed: 1, RetestBindingToken: "keep-token",
 	})
 	if err != nil {
 		t.Fatalf("record weakness: %v", err)
+	}
+	target, err := f.store.SaveLearningTarget(memory.LearningTarget{
+		KPID: f.kpID, SourceID: f.sourceID, Subject: "物理",
+		Title: "气压与沸点", ActionGoal: "说明气压与沸点的关系",
+	})
+	if err != nil {
+		t.Fatalf("save target: %v", err)
 	}
 	if _, err := f.store.SyncSessionWeaknessDoc(f.notes, f.sessionID); err != nil {
 		t.Fatalf("sync doc: %v", err)
@@ -711,12 +718,31 @@ func TestManualSetStatus(t *testing.T) {
 	if kp.Status != memory.StatusManualMastered || !kp.ManualOverride || kp.ManualReason != "老师复核" {
 		t.Fatalf("unexpected kp after manual mastered: %+v", kp)
 	}
-	gotW, _ := f.store.GetWeakness(w.ID)
-	if gotW.Status != memory.WeaknessResolved {
-		t.Fatalf("expected weakness archived, got %s", gotW.Status)
+	gotW, err := f.store.GetWeakness(w.ID)
+	if err != nil {
+		t.Fatalf("get weakness: %v", err)
 	}
-	if _, err := os.Stat(docPath); !os.IsNotExist(err) {
-		t.Fatalf("expected doc removed after manual mastered, err=%v", err)
+	if gotW.Status != memory.WeaknessActive {
+		t.Fatalf("manual_mastered must not resolve objective weakness, got %s", gotW.Status)
+	}
+	if !gotW.PersonalArchived {
+		t.Fatal("manual_mastered should personally archive the active weakness")
+	}
+	if gotW.ResolvedAt != nil {
+		t.Fatalf("manual_mastered must not set resolved_at: %v", gotW.ResolvedAt)
+	}
+	if gotW.RetestBindingToken != "keep-token" {
+		t.Fatalf("manual_mastered changed retest binding token: %q", gotW.RetestBindingToken)
+	}
+	gotTarget, err := f.store.GetLearningTarget(target.ID)
+	if err != nil {
+		t.Fatalf("get target: %v", err)
+	}
+	if gotTarget.PersonalTag != memory.PersonalTagManualKnown {
+		t.Fatalf("manual_mastered should mark target manual_known, got %q", gotTarget.PersonalTag)
+	}
+	if _, err := os.Stat(docPath); err != nil {
+		t.Fatalf("manual_mastered must keep weakness doc, err=%v", err)
 	}
 
 	if err := f.tutor.ManualSetStatus(ctx, f.kpID, memory.StatusManualWeakness, "仍需加强"); err != nil {
