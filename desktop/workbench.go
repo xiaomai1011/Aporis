@@ -19,8 +19,15 @@ import (
 
 // 工作台自有的视图状态：它们只属于界面，不进入 AppState（controller.go 不允许改动）。
 var (
-	// wbChatScroll 是对话流的滚动位置：用户没有上翻时始终跟随最新消息。
+	// wbChatScroll 是对话流的滚动位置。
 	wbChatScroll ui.ScrollState
+	// wbChatFollowEnd 记录用户当前是否贴在对话流底部；只有显式跳转或内容/高度增长时才自动贴底，
+	// 绝不在空闲帧覆写 wbChatScroll.Y，以免中断 MyGo 鼠标滚轮平滑滚动动画。
+	wbChatFollowEnd  bool = true
+	wbChatJumpBottom bool = true
+	wbChatLastMaxY   float32
+	wbChatLastSig    wbChatScrollSig
+	wbChatSigReady   bool
 	// wbSplitPct 是对话舞台占工作台宽度的百分比（可拖拽分隔条）。
 	wbSplitPct float32 = 54
 	// wbRightOpen 是右侧原课件/透视面板是否展开。
@@ -726,37 +733,152 @@ func (s *AppState) wbActiveQuestionCard(c *ui.Context, t *ui.Theme) {
 	})
 }
 
+// wbChatScrollSig 用于轻量识别对话流内容是否发生变化，避免空闲帧覆写滚动位置。
+type wbChatScrollSig struct {
+	sessionID    string
+	targetID     string
+	msgCount     int
+	totalTextLen int
+	totalExpLen  int
+	pendingLen   int
+	streamLen    int
+	hasCard      bool
+	cardLen      int
+}
+
+// wbScrollChatToBottom 请求在下一帧把对话流滚动到最新底部，并恢复自动跟随。
+func wbScrollChatToBottom() {
+	wbChatFollowEnd = true
+	wbChatJumpBottom = true
+}
+
+// wbResetChatScrollState 重置工作台对话流滚动跟踪状态（用于空状态与测试隔离）。
+func wbResetChatScrollState() {
+	wbChatScroll = ui.ScrollState{}
+	wbChatFollowEnd = true
+	wbChatJumpBottom = true
+	wbChatLastMaxY = 0
+	wbChatLastSig = wbChatScrollSig{}
+	wbChatSigReady = false
+}
+
+// wbSyncChatScroll 仅在显式跳底、切换会话/目标，或用户本来贴在底部且内容/布局高度增长时，
+// 才把 wbChatScroll.Y 设为 math.MaxFloat32；空闲帧与滚动过程中绝不覆写 wbChatScroll.Y，
+// 防止 MyGo 的 adoptScroll 将覆写误判为应用接管而清空正在进行的滚轮平滑动画（st.wheel = nil）。
+func (s *AppState) wbSyncChatScroll(sig wbChatScrollSig) {
+	const bottomEpsilon = 2.0
+
+	// 从知识库/复习点回历史某条记录时，把滚动控制权交给目标消息的 ScrollIntoView。
+	if strings.TrimSpace(s.desk.jumpID) != "" {
+		wbChatJumpBottom = false
+		wbChatFollowEnd = false
+		wbChatLastSig = sig
+		wbChatSigReady = true
+		wbChatLastMaxY = wbChatScroll.MaxY
+		return
+	}
+
+	contextSwitched := !wbChatSigReady ||
+		sig.sessionID != wbChatLastSig.sessionID ||
+		sig.targetID != wbChatLastSig.targetID
+	contentChanged := wbChatSigReady && sig != wbChatLastSig
+	maxYGrew := wbChatSigReady && wbChatScroll.MaxY > wbChatLastMaxY+bottomEpsilon
+
+	if wbChatJumpBottom || contextSwitched {
+		wbChatJumpBottom = false
+		wbChatFollowEnd = true
+		wbChatScroll.Y = math.MaxFloat32
+		wbChatLastSig = sig
+		wbChatSigReady = true
+		wbChatLastMaxY = wbChatScroll.MaxY
+		return
+	}
+
+	refMaxY := wbChatScroll.MaxY
+	if maxYGrew {
+		refMaxY = wbChatLastMaxY
+	}
+	atBottom := wbChatScroll.Y >= refMaxY-bottomEpsilon
+
+	switch {
+	case contentChanged:
+		if wbChatFollowEnd && atBottom {
+			wbChatScroll.Y = math.MaxFloat32
+		} else {
+			wbChatFollowEnd = false
+		}
+	case maxYGrew && wbChatScroll.Y < wbChatScroll.MaxY-bottomEpsilon:
+		if wbChatFollowEnd && atBottom {
+			wbChatScroll.Y = math.MaxFloat32
+		} else {
+			wbChatFollowEnd = false
+		}
+	default:
+		wbChatFollowEnd = wbChatScroll.Y >= wbChatScroll.MaxY-bottomEpsilon
+	}
+
+	wbChatLastSig = sig
+	wbChatSigReady = true
+	wbChatLastMaxY = wbChatScroll.MaxY
+}
+
 // wbChatStream 渲染居中的编辑风对话流：消息平铺在画布上，不套卡片外框。
 func (s *AppState) wbChatStream(c *ui.Context, t *ui.Theme) {
 	pinCard := s.wbHasActiveQuestionCard() && s.wbTutorLiveActivity()
-	hasMessages := false
+	visibleCount := 0
+	totalTextLen := 0
+	totalExpLen := 0
 	for i := range s.Messages {
 		msg := &s.Messages[i]
 		if !s.studyVisible(msg) {
 			continue
 		}
 		if strings.TrimSpace(msg.Body) != "" || strings.TrimSpace(msg.Title) != "" {
-			hasMessages = true
-			break
+			visibleCount++
+			totalTextLen += len(msg.Body) + len(msg.Title) + len(msg.Badge)
+			if msg.Study != nil {
+				totalExpLen += len(msg.Study.Experiment)
+			}
 		}
 	}
+	hasMessages := visibleCount > 0
 	pending := s.pendingStudyQuestion()
 	if !hasMessages && pending == "" && s.StreamingText == "" {
 		if pinCard {
+			wbResetChatScrollState()
 			ui.Box(c).Grow(1).FillWidth()
 			return
 		}
 		if !s.wbHasActiveQuestionCard() {
+			wbResetChatScrollState()
 			s.wbChatEmpty(c, t)
 			return
 		}
 	}
 
-	// 用户没有上翻时始终贴住最新消息。
-	if wbChatScroll.Y >= wbChatScroll.MaxY {
-		wbChatScroll.Y = math.MaxFloat32
+	sessionID := ""
+	if s.ActiveSession != nil {
+		sessionID = s.ActiveSession.ID
 	}
-	ui.Scroll(c).Grow(1).FillWidth().TrackScroll(&wbChatScroll).Children(func() {
+	inlineCard := s.wbHasActiveQuestionCard() && !pinCard
+	cardLen := 0
+	if inlineCard && s.ActiveSnapshot != nil {
+		cardLen = len(s.ActiveSnapshot.Question) + len(s.ActiveSnapshot.PublicRequirements)
+	}
+	sig := wbChatScrollSig{
+		sessionID:    sessionID,
+		targetID:     s.SelectedTargetID,
+		msgCount:     visibleCount,
+		totalTextLen: totalTextLen,
+		totalExpLen:  totalExpLen,
+		pendingLen:   len(pending),
+		streamLen:    len(s.StreamingText),
+		hasCard:      inlineCard,
+		cardLen:      cardLen,
+	}
+
+	s.wbSyncChatScroll(sig)
+	ui.Scroll(c.Key("workbench-chat-stream")).Grow(1).FillWidth().TrackScroll(&wbChatScroll).Children(func() {
 		ui.Column(c).FillWidth().MaxWidth(780).Padding(20, 28).Gap(18).AlignSelf(ui.Center).Children(func() {
 			if s.wbHasActiveQuestionCard() && !pinCard {
 				s.wbActiveQuestionCard(c, t)

@@ -21,6 +21,16 @@
 
 **怎样取证**　留一段连续对话、首次导入和重开后的界面、相应会话的 `study_turn`、`study_review` 及练习前后的相关记录，足以证明归属与变化即可。若实现采用了等价存储，附对应记录。对照组更换题材，不用固定文案匹配代替语义判断。只跑 Mock 时，真人感受和真实模型教学质量均记未测。
 
+## RC5 对话流鼠标滚轮修复与回归
+
+2026-12-25 · Windows x64 · `bin/Aporis-RC5.exe` · SHA-256 `814AA624F1304C4D2064B9E825794868CC72413CFB39605371492EC6013FB714`（历史 `bin/Aporis-RC2.exe`、`bin/Aporis-RC3.exe` 与 `bin/Aporis-RC4.exe` 均保留）。
+
+- **修复内容**：修复 `desktop/workbench.go` 每帧在 `wbChatScroll.Y >= wbChatScroll.MaxY` 时无条件覆写 `math.MaxFloat32` 导致 MyGo `wheelGlide` 鼠标滚轮平滑动画在首帧被 `adoptScroll` 中断的问题；改为仅在显式跳底、切换会话/目标或贴底且内容/布局高度真实增长时才跟随到底部，为对话流滚动容器绑定稳定键 `workbench-chat-stream`，并保持 `submitChat` / `SelectTarget` / `SubmitActiveItemAttemptAsync` 跳底与知识库 `jumpID` 回跳兼容。
+- **验证结果**：
+  - 离线模拟与无头 UI：`go run ./cmd/harness-cli doctor`、`go vet ./...`、`go test -count=1 -timeout 180s ./...` 全仓 13 包全部通过，新增 `desktop/chat_scroll_test.go` 4 组 `tt.Wheel` 回归用例（修复前 `TestWorkbenchChatWheelScrollRepro` 稳定复现卡死在 `3301.7363`，修复后首格上滚 `-120`、连续上滚 `-396`、下滚 `+120`、回底再上滚、`Busy`/流式输出不强拉回底、右栏展开、表格/代码块上方滚轮与左栏滚轮全部通过）。
+  - 打包与原生启停：`bin/Aporis-RC5.exe --aporis-evaluate-starlark` 四项沙箱校验全通；隔离配置原生启动、关闭与重开退出码均为 `0`，SQLite `PRAGMA integrity_check = ok`。
+  - 未测项：本轮仅改动前端滚动状态同步，未重复发起付费真实模型调用（模型逻辑与 RC4 完全一致）；真人实体鼠标在主窗口内长对话上下滚轮体感、中文输入法日常试用与跨天学习效率待用户直接验证。
+
 ## RC4 全链路真实模型扫雷修复与全通验收
 
 2026-12-25 · Windows x64 · `bin/Aporis-RC4.exe` · SHA-256 `B84A8EC7D77996EDECCE5340A3480D528B22A92B40B3B6487AD19915E2FDE3F9`（历史 `bin/Aporis-RC2.exe` 与 `bin/Aporis-RC3.exe` 保留）。在获授权条件下，使用 `nerv-base/DeepSeek-V4.1-Flash`（本机网关 + 隔离临时库 + 固定只读 PDF 夹具与本机 `httptest` 网页服务）执行 5 大端到端真模扫雷套件，一次性定位并修复 3 项仅在真实模型下暴露的代码缺陷后全量复测通过。完整证据位于 [Aporis-RC3-20261225](file:///D:/Documents/Aporis/Aporis-RC3-20261225/)（`full-live-before.log`、`full-live-s3cd-before.log`、`full-live-after.log`、`rc4-full-offline-test.log`、`rc4-native-check/`）。

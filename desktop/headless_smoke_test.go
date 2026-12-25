@@ -24,6 +24,11 @@ func resetDesktopUIState(t *testing.T) {
 	oldCollapsedSources := collapsedSources
 	oldSidebarCollapsed := sidebarCollapsed
 	oldChatScroll := wbChatScroll
+	oldChatFollowEnd := wbChatFollowEnd
+	oldChatJumpBottom := wbChatJumpBottom
+	oldChatLastMaxY := wbChatLastMaxY
+	oldChatLastSig := wbChatLastSig
+	oldChatSigReady := wbChatSigReady
 	oldSplitPct := wbSplitPct
 	oldRightOpen := wbRightOpen
 	oldRightTab := wbRightTab
@@ -38,7 +43,7 @@ func resetDesktopUIState(t *testing.T) {
 
 	collapsedSources = map[string]bool{}
 	sidebarCollapsed = false
-	wbChatScroll = ui.ScrollState{}
+	wbResetChatScrollState()
 	wbSplitPct = 54
 	wbRightOpen = false
 	wbRightTab = "source"
@@ -55,6 +60,11 @@ func resetDesktopUIState(t *testing.T) {
 		collapsedSources = oldCollapsedSources
 		sidebarCollapsed = oldSidebarCollapsed
 		wbChatScroll = oldChatScroll
+		wbChatFollowEnd = oldChatFollowEnd
+		wbChatJumpBottom = oldChatJumpBottom
+		wbChatLastMaxY = oldChatLastMaxY
+		wbChatLastSig = oldChatLastSig
+		wbChatSigReady = oldChatSigReady
 		wbSplitPct = oldSplitPct
 		wbRightOpen = oldRightOpen
 		wbRightTab = oldRightTab

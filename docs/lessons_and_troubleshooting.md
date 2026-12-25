@@ -10,6 +10,19 @@
 - 关闭程序后检查数据库完整性和 WAL 状态。
 - 长对话缺少前文时查看目标版本、历史条数、归档缓存（`study_archive_cache`）与装配报告；当前归档按固定 12 条消息窗口分段，支持原文回查，尚未按模型剩余 token 水位动态触发语义压缩。
 
+## 已修 · RC5 对话流鼠标滚轮上下滚动被逐帧贴底逻辑打断
+
+2026-12-25，真人试用 `bin/Aporis-RC4.exe` 时反馈工作台对话上下文鼠标上下滚轮失效，已在 `bin/Aporis-RC5.exe` 修复：
+
+- **根因**：`desktop/workbench.go` 的 `wbChatStream` 此前每帧在调用 `ui.Scroll(...).TrackScroll(&wbChatScroll)` 前执行 `if wbChatScroll.Y >= wbChatScroll.MaxY { wbChatScroll.Y = math.MaxFloat32 }`。Windows 实体鼠标滚轮发送 `WM_MOUSEWHEEL`（`delta = ±120`，`Precise = false`）时，MyGo v0.11.1 默认启动 150ms 平滑滑动动画 `wheelGlide`（`ui/wheel.go`），在动画第 0 帧位移仍为 `0`、`wbChatScroll.Y` 仍等于 `MaxY`。随后视图帧再次把 `wbChatScroll.Y` 覆写成 `math.MaxFloat32`，导致 `TrackScroll` 内部的 `adoptScroll()` 误判为「应用主动接管滚动」并立即清空 `st.wheel = nil`，把每一格向上滚轮都在位移前打断并拉回底部；同时对话流 `ui.Scroll` 缺少稳定键，上方条件任务条出现/消失可能影响滚动容器身份。
+- **方案**：在 `desktop/workbench.go` 引入轻量内容签名 `wbChatScrollSig` 与 `wbSyncChatScroll` / `wbScrollChatToBottom`，**仅在**显式跳底（发送消息、提交作答、切会话/切目标）、或用户本来就贴在底部且内容/布局高度真实增长时才设置 `wbChatScroll.Y = math.MaxFloat32`；空闲帧与滚轮过程中绝不覆写 `wbChatScroll.Y`，并给对话流滚动容器绑定稳定键 `c.Key("workbench-chat-stream")`；同时从知识库/复习点回原对话（`s.desk.jumpID`）时把滚动控制权完整交回 `ScrollIntoView`。
+- **验证与回归防线**：新增 `desktop/chat_scroll_test.go`（4 组无头 `tt.Wheel` + `tt.Advance` 回归用例），覆盖贴底首格上滚、连续多格上下滚、滚回底部后再上滚、空白侧边/Markdown 表格代码块上方滚轮、`Busy` 脉动帧滚动、上翻看历史时流式输出不强拉回底、贴底时自动跟随新消息、上翻后发新消息跳底、开关上方条/展开右栏与知识库跳回原对话，以及左栏资料树滚轮。
+
+```powershell
+$env:CGO_ENABLED='0'
+go test -count=1 -v ./desktop -run '^TestWorkbench.*(Chat|Wheel)'
+```
+
 ## 已修 · RC4 真模扫雷暴露的出题门禁误杀与联网查证二次覆写
 
 2026-12-25，全链路 5 套件真实模型端到端扫雷定位并修复 3 项仅在真实大模型下暴露的问题：

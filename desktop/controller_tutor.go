@@ -873,7 +873,7 @@ func (s *AppState) SelectTarget(targetID string) {
 	}
 	if s.SelectedTargetID != target.ID {
 		s.FreeAskExcerpt = ""
-		wbChatScroll.Y = wbChatScroll.MaxY
+		wbScrollChatToBottom()
 	}
 	s.SelectedTargetID = target.ID
 	if target.SourceID == s.SelectedSourceID && target.KPID != "" && s.studying() {
@@ -1673,6 +1673,7 @@ func (s *AppState) SubmitActiveItemAttemptAsync(answer string) {
 	snap := s.captureTutorContext()
 	s.AnswerInput = answer
 	s.DraftDirty = answer != item.DraftText
+	wbScrollChatToBottom()
 	s.launchOp("正在提交作答并评分…", func(h *engine.Harness, ctx context.Context) {
 		currentItem, err := h.Store().GetActivityItem(item.ID)
 		if err != nil {

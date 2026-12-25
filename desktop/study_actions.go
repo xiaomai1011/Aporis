@@ -22,7 +22,7 @@ func (s *AppState) submitChat(interrupt bool) {
 	if s.Busy && (!interrupt || !s.interruptChat()) {
 		return
 	}
-	wbChatScroll.Y = wbChatScroll.MaxY
+	wbScrollChatToBottom()
 	s.sendStudyQuestion()
 }
 

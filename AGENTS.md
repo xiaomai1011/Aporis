@@ -1,6 +1,12 @@
 # Aporis 开发主控交接
 
-2026-12-25 · 当前 Windows 候选为 `bin/Aporis-RC4.exe`（SHA-256 前 12 位 `B84A8EC7D779`，保留 `bin/Aporis-RC2.exe` 与 `bin/Aporis-RC3.exe`）。已完成全仓 13 包（500 顶层用例 / 382 子用例）、独立 QA 7 组反例、固定 3 份真实 PDF 回归、**全链路 5 套件授权真实 DeepSeek 端到端扫雷与修复复测**以及 `bin/Aporis-RC4.exe` 隔离原生启动/交互/重开校验，全部通过；当前唯一待验项为真人中文输入法日常试用与跨天学习效率对照。
+2026-12-25 · 当前 Windows 候选为 `bin/Aporis-RC5.exe`（SHA-256 前 12 位 `814AA624F130`，保留 `bin/Aporis-RC2.exe`、`bin/Aporis-RC3.exe` 与 `bin/Aporis-RC4.exe`）。在 RC4 全链路真模扫雷与离线全通基线上，已修复真人试用反馈的工作台对话流鼠标滚轮上下滚动失效问题并补齐 4 组 MyGo `tt.Wheel` 永久回归测试；当前待验项为真人实体鼠标与中文输入法日常试用及跨天学习效率对照。
+
+## 2026-12-25 RC5 对话流鼠标滚轮修复
+
+- 工作树仍在 `D:\Documents\deepseek-harness\Aporis\开发`（`xiaomai1011/开发`）。新候选 `bin/Aporis-RC5.exe` SHA-256：`814AA624F1304C4D2064B9E825794868CC72413CFB39605371492EC6013FB714`。详见[RC5 对话流鼠标滚轮修复与回归](docs/tutor_acceptance.md#rc5-对话流鼠标滚轮修复与回归)与[故障排查](docs/lessons_and_troubleshooting.md#已修--rc5-对话流鼠标滚轮上下滚动被逐帧贴底逻辑打断)。
+- 根因为 `desktop/workbench.go` 每帧在 `wbChatScroll.Y >= wbChatScroll.MaxY` 时写入 `math.MaxFloat32`，在 Windows 实体鼠标滚轮触发 MyGo 150ms `wheelGlide` 动画的首帧（位移尚未变化）被 `adoptScroll()` 误判为应用接管并执行 `st.wheel = nil`，导致每格上滚都被立即取消。现改为通过 `wbChatScrollSig` / `wbSyncChatScroll` 仅在显式跳底、切上下文或贴底且内容/高度增长时贴底，并给对话流 `ui.Scroll` 绑定稳定键 `workbench-chat-stream`。
+- 本轮为纯桌面滚动状态修复，未重复发起付费真实模型调用；全仓 13 包 `go vet ./...`、`go test -count=1 -timeout 180s ./...`（含新增 `desktop/chat_scroll_test.go` 4 组 `tt.Wheel` 用例）、`harness-cli doctor`、打包 Worker 与原生隔离启停/重开校验均已通过。
 
 ## 2026-12-25 RC4 全链路真模扫雷与修复收口
 
