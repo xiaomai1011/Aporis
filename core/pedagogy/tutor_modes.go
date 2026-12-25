@@ -494,7 +494,20 @@ func (t *Tutor) FollowUpAsk(ctx context.Context, req FollowUpAskRequest) (Follow
 		if plan.Tool == studyPlanToolLesson && wineHasReusablePrevious(req.PreviousExperiment) && WineContinuationCue(question) {
 			plan = StudyPlan{Tool: studyPlanToolWine}
 		}
-		req.EnableWebSearch = plan.Tool == studyPlanToolSearch && plan.Query != "" && plan.Query == req.SearchQuery
+		pq := grounding.AnalyzePublicQuery(question)
+		switch {
+		case pq.Refused:
+			req.EnableWebSearch = false
+		case plan.Tool == studyPlanToolSearch && plan.Query != "" && plan.Query == req.SearchQuery:
+			req.EnableWebSearch = true
+		case req.EnableWebSearch && strings.TrimSpace(req.SearchQuery) != "" &&
+			strings.TrimSpace(req.SearchQuery) != question && pq.Requested && plan.Tool == studyPlanToolLesson:
+			// Caller explicitly supplied a sanitized public query for a verified
+			// online check request; preserve it instead of silently clearing it.
+			req.EnableWebSearch = true
+		default:
+			req.EnableWebSearch = false
+		}
 		req.SearchUnavailable = req.SearchUnavailable || plan.Unavailable
 	}
 	var groundingText string

@@ -527,7 +527,7 @@ func (t *Tutor) GenerateDiscriminativeVariant(ctx context.Context, req VariantRe
 				return snapshot, intent, fmt.Errorf("%w: 盲解重写后仍有硬性违规：%s",
 					ErrBlindSolveConflict, formatGuardrailViolations(violations))
 			}
-			if issues := learnerRequestIssues(spec.LearnerRequest, rewritten); len(issues) > 0 {
+			if issues := learnerRequestIssuesForTarget(spec.LearnerRequest, rewritten, target.Title); len(issues) > 0 {
 				return snapshot, intent, fmt.Errorf("%w: 盲解重写后未满足学生要求：%s",
 					ErrBlindSolveConflict, formatLearnerRequestIssues(issues))
 			}
@@ -568,7 +568,7 @@ func (t *Tutor) prepareGeneratedCandidate(
 		}
 		intent = completeIntent(intent, spec.Target, spec.Hypothesis, spec.ChangeKind)
 		violations := t.strictSnapshotViolations(snapshot)
-		requestIssues := learnerRequestIssues(spec.LearnerRequest, snapshot)
+		requestIssues := learnerRequestIssuesForTarget(spec.LearnerRequest, snapshot, spec.Target.Title)
 		var intentErr error
 		if requireDiscrimination {
 			intentErr = validateIntentPredictions(intent, false)
@@ -664,6 +664,13 @@ func (t *Tutor) generateSnapshotCandidate(ctx context.Context, spec snapshotGene
 	var user strings.Builder
 	if req := strings.TrimSpace(spec.LearnerRequest); req != "" {
 		fmt.Fprintf(&user, "学生原始要求（必须在题面中全部满足）：%s\n", req)
+		constraints := parseLearnerRequest(req)
+		if len(constraints.ScenarioTerms) > 0 {
+			fmt.Fprintf(&user, "必含情境词（题面须自然包含）：%s\n", strings.Join(constraints.ScenarioTerms, "、"))
+		}
+		if len(constraints.ForbiddenTerms) > 0 {
+			fmt.Fprintf(&user, "明确排除项（直接避开，不要在题干或选项中考查或提及）：%s\n", strings.Join(constraints.ForbiddenTerms, "、"))
+		}
 	}
 	fmt.Fprintf(&user, "学习目标：%s\n行动目标：%s\n", spec.Target.Title, spec.Target.ActionGoal)
 	if len(spec.Target.Conditions) > 0 {
@@ -1245,7 +1252,7 @@ func (t *Tutor) startSingleActivityCore(ctx context.Context, req StartSingleActi
 	if err != nil {
 		return ActivitySessionView{}, err
 	}
-	if issues := learnerRequestIssues(req.LearnerRequest, snapshot); len(issues) > 0 {
+	if issues := learnerRequestIssuesForTarget(req.LearnerRequest, snapshot, target.Title); len(issues) > 0 {
 		return ActivitySessionView{}, fmt.Errorf("%w: 未满足学生原始要求：%s", ErrQuestionGateFailed, formatLearnerRequestIssues(issues))
 	}
 	snapshot.LearnerRequest = strings.TrimSpace(req.LearnerRequest)

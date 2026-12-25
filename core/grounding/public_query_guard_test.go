@@ -64,6 +64,7 @@ func TestPublicQueryKNNDefaultDistanceMetric(t *testing.T) {
 		{"学号 STUDENT_QA_42，请查一下 scikit-learn 的 KNN 默认距离度量", "scikit-learn KNN 默认距离度量"},
 		{"请联网查一下 scikit-learn 的 PCA 默认参数", "scikit-learn PCA 默认参数"},
 		{"请联网查一下 pandas 的 read_csv 默认编码", "pandas read_csv 默认编码"},
+		{"请联网核实一下 benchmark 最新版本页面里的表格，是不是 209 行？那列数是多少？", "benchmark 最新版本"},
 	}
 	for _, tc := range cases {
 		got := AnalyzePublicQuery(tc.question)

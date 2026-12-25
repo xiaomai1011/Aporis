@@ -139,3 +139,33 @@ func TestSingleChoiceRejectsMultiSelectStem(t *testing.T) {
 		t.Fatal("wrong choice type accepted")
 	}
 }
+
+func TestLearnerRequestTargetTopicAndDisclaimedExclusion(t *testing.T) {
+	// Natural English grammar single-choice item under target "一般过去时" must
+	// not be forced to spoil the Chinese tense label verbatim in the stem.
+	engStem := FrozenItemSnapshot{
+		Question: "Choose the correct verb form:\nYesterday I ____ my friend.\nA. visit\nB. visited\nC. visits\nD. visiting",
+	}
+	if issues := learnerRequestIssuesForTarget("我准备好了，来一道关于一般过去时的单选题。", engStem, "一般过去时"); len(issues) != 0 {
+		t.Fatalf("natural target-aligned English item rejected: %v", issues)
+	}
+	// If the learner asked for a different topic than the target title, still enforce it.
+	if issues := learnerRequestIssuesForTarget("来一道关于最短路径问题的单选题。", engStem, "一般过去时"); len(issues) == 0 {
+		t.Fatal("off-topic stem should still be rejected when requested topic differs from target")
+	}
+
+	// Explicit disclaimer mentioning the excluded term ("不考虑标准化") is not a violation,
+	// whereas positively testing the excluded term ("标准化后的距离") still is.
+	disclaimed := FrozenItemSnapshot{
+		Question: "【单选题】以蓝莓分类为例，围绕 KNN（不考虑标准化，直接用原始尺寸计算欧氏距离），最近 3 个邻居为 2 熟 1 生，预测结果是？\nA. 熟\nB. 生\nC. 无法确定\nD. 平均",
+	}
+	if issues := learnerRequestIssuesForTarget("给我出一道用蓝莓举例的 KNN 单选题，不要涉及标准化。", disclaimed, "KNN 投票规则"); len(issues) != 0 {
+		t.Fatalf("explicit disclaimer of excluded term should pass: %v", issues)
+	}
+	violating := FrozenItemSnapshot{
+		Question: "【单选题】以蓝莓分类为例，先对特征做标准化再计算 KNN 距离，预测结果是？\nA. 熟\nB. 生",
+	}
+	if issues := learnerRequestIssuesForTarget("给我出一道用蓝莓举例的 KNN 单选题，不要涉及标准化。", violating, "KNN 投票规则"); len(issues) == 0 {
+		t.Fatal("positive use of excluded term must still be rejected")
+	}
+}

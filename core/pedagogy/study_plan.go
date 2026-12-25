@@ -277,7 +277,13 @@ func studyPlanExtractCode(question string) (string, bool) {
 
 func studyPlanSearch(question string, canSearch bool) (StudyPlan, bool) {
 	pq := grounding.AnalyzePublicQuery(question)
-	if !pq.Requested || pq.Refused || strings.TrimSpace(pq.Query) == "" {
+	if !pq.Requested || pq.Refused {
+		return StudyPlan{}, false
+	}
+	if strings.TrimSpace(pq.Query) == "" {
+		if !canSearch {
+			return StudyPlan{Tool: studyPlanToolLesson, Unavailable: true}, true
+		}
 		return StudyPlan{}, false
 	}
 	if !canSearch {

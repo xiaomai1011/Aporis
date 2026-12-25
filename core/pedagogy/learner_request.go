@@ -21,6 +21,9 @@ type learnerRequestConstraints struct {
 	Raw            string
 	QuestionType   string
 	RequiredTerms  []string
+	ScenarioTerms  []string
+	TopicTerms     []string
+	ASCIITerms     []string
 	ForbiddenTerms []string
 }
 
@@ -55,16 +58,21 @@ func parseLearnerRequest(raw string) learnerRequestConstraints {
 	}
 
 	required := make([]string, 0, 4)
+	scenarios := make([]string, 0, 2)
+	topics := make([]string, 0, 2)
+	asciiTerms := make([]string, 0, 2)
 	for _, pattern := range learnerScenarioPatterns {
 		if m := pattern.FindStringSubmatch(raw); len(m) == 2 {
 			if term := cleanLearnerTerm(m[1]); term != "" {
 				required = append(required, term)
+				scenarios = append(scenarios, term)
 			}
 		}
 	}
 	if m := learnerAboutPattern.FindStringSubmatch(raw); len(m) == 2 {
 		if term := cleanLearnerTerm(m[1]); term != "" {
 			required = append(required, term)
+			topics = append(topics, term)
 		}
 	}
 	if m := learnerTopicPattern.FindStringSubmatch(raw); len(m) == 2 {
@@ -79,12 +87,14 @@ func parseLearnerRequest(raw string) learnerRequestConstraints {
 			}
 			if term != "" {
 				required = append(required, term)
+				topics = append(topics, term)
 			}
 		}
 	}
 	for _, token := range learnerASCIIToken.FindAllString(raw, -1) {
 		if term := cleanLearnerTerm(token); term != "" {
 			required = append(required, term)
+			asciiTerms = append(asciiTerms, term)
 		}
 	}
 
@@ -109,24 +119,30 @@ func parseLearnerRequest(raw string) learnerRequestConstraints {
 	for _, term := range constraints.ForbiddenTerms {
 		forbiddenSet[normalizeLearnerMatch(term)] = true
 	}
-	filtered := make([]string, 0, len(required))
-	for _, term := range required {
-		norm := normalizeLearnerMatch(term)
-		if norm == "" || forbiddenSet[norm] {
-			continue
-		}
-		conflict := false
-		for forbidden := range forbiddenSet {
-			if forbidden != "" && (strings.Contains(norm, forbidden) || strings.Contains(forbidden, norm)) {
-				conflict = true
-				break
+	filterRequired := func(terms []string) []string {
+		filtered := make([]string, 0, len(terms))
+		for _, term := range terms {
+			norm := normalizeLearnerMatch(term)
+			if norm == "" || forbiddenSet[norm] {
+				continue
+			}
+			conflict := false
+			for f := range forbiddenSet {
+				if f != "" && (strings.Contains(norm, f) || strings.Contains(f, norm)) {
+					conflict = true
+					break
+				}
+			}
+			if !conflict {
+				filtered = append(filtered, term)
 			}
 		}
-		if !conflict {
-			filtered = append(filtered, term)
-		}
+		return dedupLearnerTerms(filtered)
 	}
-	constraints.RequiredTerms = dedupLearnerTerms(filtered)
+	constraints.RequiredTerms = filterRequired(required)
+	constraints.ScenarioTerms = filterRequired(scenarios)
+	constraints.TopicTerms = filterRequired(topics)
+	constraints.ASCIITerms = filterRequired(asciiTerms)
 	return constraints
 }
 
@@ -178,22 +194,81 @@ func countLearnerChoiceOptions(question string) int {
 	return len(seen)
 }
 
+var learnerExclusionPrefixes = []string{
+	"不要使用", "不用使用", "不要进行", "不用进行", "不要考虑", "不用考虑", "不要涉及", "不用涉及",
+	"不做", "不用", "不要", "不考虑", "不涉及", "不进行", "不需要", "无需", "不必",
+	"未经", "未做", "未进行", "未采用", "未", "免做", "免于", "免", "忽略", "排除", "跳过", "省略", "不",
+}
+
+// learnerQuestionUsesForbiddenTerm reports whether a forbidden term appears in
+// the stem outside an explicit disclaimer/exclusion phrase (such as "无需标准化"
+// or "不考虑标准化，直接计算距离").
+func learnerQuestionUsesForbiddenTerm(normalizedQuestion, normalizedTerm string) bool {
+	if normalizedTerm == "" {
+		return false
+	}
+	offset := 0
+	for offset < len(normalizedQuestion) {
+		idx := strings.Index(normalizedQuestion[offset:], normalizedTerm)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		before := normalizedQuestion[:pos]
+		// Strip benign quote/bracket wrappers immediately preceding the term.
+		before = strings.TrimRight(before, "“”\"'‘’「」『』《》()（）[]【】")
+		disclaimed := false
+		for _, pref := range learnerExclusionPrefixes {
+			if strings.HasSuffix(before, pref) {
+				disclaimed = true
+				break
+			}
+		}
+		if !disclaimed {
+			return true
+		}
+		offset = pos + len(normalizedTerm)
+	}
+	return false
+}
+
 func learnerRequestIssues(raw string, snapshot FrozenItemSnapshot) []string {
+	return learnerRequestIssuesForTarget(raw, snapshot, "")
+}
+
+func learnerRequestIssuesForTarget(raw string, snapshot FrozenItemSnapshot, targetTitle string) []string {
 	constraints := parseLearnerRequest(raw)
 	if constraints.Raw == "" {
 		return nil
 	}
 	issues := make([]string, 0, 2)
 	question := normalizeLearnerMatch(snapshot.Question)
+	normTarget := normalizeLearnerMatch(targetTitle)
+	isHardTerm := map[string]bool{}
+	for _, term := range constraints.ScenarioTerms {
+		isHardTerm[normalizeLearnerMatch(term)] = true
+	}
+	for _, term := range constraints.ASCIITerms {
+		isHardTerm[normalizeLearnerMatch(term)] = true
+	}
 	for _, term := range constraints.RequiredTerms {
 		norm := normalizeLearnerMatch(term)
-		if norm != "" && !strings.Contains(question, norm) {
-			issues = append(issues, "题面缺少学生要求保留的内容「"+term+"」")
+		if norm == "" || strings.Contains(question, norm) {
+			continue
 		}
+		// When the learner named the already-selected target topic itself (e.g.,
+		// "关于一般过去时的单选题" under target "一般过去时"), do not force the
+		// Chinese topic label verbatim into the stem — doing so spoils language
+		// and conceptual questions. Explicit scenarios ("用蓝莓举例") and ASCII
+		// tokens ("KNN") remain strictly verified.
+		if !isHardTerm[norm] && normTarget != "" && (strings.Contains(normTarget, norm) || strings.Contains(norm, normTarget)) {
+			continue
+		}
+		issues = append(issues, "题面缺少学生要求保留的内容「"+term+"」")
 	}
 	for _, term := range constraints.ForbiddenTerms {
 		norm := normalizeLearnerMatch(term)
-		if norm != "" && strings.Contains(question, norm) {
+		if norm != "" && learnerQuestionUsesForbiddenTerm(question, norm) {
 			issues = append(issues, "题面出现学生要求排除的内容「"+term+"」")
 		}
 	}

@@ -35,7 +35,7 @@ var (
 	pqLineLabel     = regexp.MustCompile(`第[一二三四五六七八九十0-9]+行`)
 	pqQuotes        = regexp.MustCompile("[“”\"'‘’「」『』]")
 	pqVersionPhrase = regexp.MustCompile(`(?i)最新版本|最新版|最新发布|最新消息|最新情况|最新数据|最新进展|最新动态|最新价格|发布时间|发布日期|发行时间|版本说明|版本信息|版本历史|版本记录|更新说明|更新内容|版本|最新|latest version|latest release|newest version|current version|release date|release notes|latest|newest|release|version`)
-	pqQuestionTail  = regexp.MustCompile(`(?i)(?:的)?(?:获得者|得主|信息|情况|内容|介绍|说明|定义|原理|用法|区别|作用|特点|历史|记录|新闻|消息|数据|进展|动态|价格|发布时间|发布日期)$|(?:是什么|是啥|有多少|多少|怎样|如何|吗|呢)$`)
+	pqQuestionTail  = regexp.MustCompile(`(?i)(?:的)?(?:页面里的表格|页面中的表格|页面表格|网页里的表格|网页表格|文档里的表格|文档表格|页面|网页|表格|获得者|得主|信息|情况|内容|介绍|说明|定义|原理|用法|区别|作用|特点|历史|记录|新闻|消息|数据|进展|动态|价格|发布时间|发布日期)$|(?:是什么|是啥|有多少|多少|怎样|如何|吗|呢)$`)
 	pqFillerPrefix  = regexp.MustCompile(`^(?:\s|请|麻烦|帮我|帮忙|请你|你帮我|给我|我想请|想请|我想知道|想知道|我想了解|想了解|我想|想要|想|请问|告诉我|了解一下|看看|看一下|关于|有关)+`)
 	pqEnglishPrefix = regexp.MustCompile(`(?i)^(?:the|a|an|please)\s+`)
 	pqClauseSplit   = regexp.MustCompile(`[\n。；;！!？?，,]+`)

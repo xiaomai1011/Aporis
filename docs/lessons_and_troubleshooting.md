@@ -10,6 +10,19 @@
 - 关闭程序后检查数据库完整性和 WAL 状态。
 - 长对话缺少前文时查看目标版本、历史条数、归档缓存（`study_archive_cache`）与装配报告；当前归档按固定 12 条消息窗口分段，支持原文回查，尚未按模型剩余 token 水位动态触发语义压缩。
 
+## 已修 · RC4 真模扫雷暴露的出题门禁误杀与联网查证二次覆写
+
+2026-12-25，全链路 5 套件真实模型端到端扫雷定位并修复 3 项仅在真实大模型下暴露的问题：
+
+1. **单题主题词字面硬匹配误杀自然题面**：`core/pedagogy/learner_request.go` 原将“关于一般过去时的单选题”中的当前目标主题名强制作为题干必含词，导致真实模型出自然英语语法选择题（不在题干剧透时态标签）时被门禁反复打回重写。现拆出 `learnerRequestIssuesForTarget`，仅对显式情境词与 ASCII 术语做字面强制校验，不再强制把已选中目标的中文标题硬塞进题干。
+2. **排除词机械子串查杀误杀显式排除说明**：`learnerRequestIssues` 原直接 `strings.Contains(question, forbidden)`，当模型在题干写“不考虑标准化”以明确遵守要求时被误判违规。现通过 `learnerQuestionUsesForbiddenTerm` 放行显式否定排除语境，同时仍严格拦截正向考查，并在 `activity.go` 提示词中明确告知排除项约束。
+3. **联网查证在 `Study` 路径被 `PlanStudy` 二次覆写关闭**：`core/pedagogy/tutor_modes.go` 在 `PlanStudy` 后无条件覆写 `req.EnableWebSearch`，且 `core/grounding/public_query.go` 未清洗“页面里的表格”等无害网页载体尾词。现仅在学生明确拒绝联网时强制关闭，保留调用方已授权的脱敏 `SearchQuery`，并支持网页表格载体尾词清洗（`B7-S` 真实模型正文核实复测通过）。
+
+```powershell
+$env:CGO_ENABLED='0'
+go test -count=1 ./core/grounding ./core/pedagogy -run '^Test(LearnerRequest|SingleChoice|PublicQuery)'
+```
+
 ## 已修 · RC3 离线守门语序漏水、泛词串入 Wine 与拒跑卡片断点
 
 2026-12-25，RC2 独立对抗验收暴露 5 类确定性边界与接线缺陷，已在 RC3 收口修复：
