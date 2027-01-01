@@ -47,10 +47,10 @@ type OpenAIClient struct {
 	endpoint       string
 	modelsEndpoint string
 	apiKey         string
-	model      string
-	vision     *bool
-	extra      map[string]string
-	httpClient *http.Client
+	model          string
+	vision         *bool
+	extra          map[string]string
+	httpClient     *http.Client
 }
 
 // InferVisionSupport 根据常见多模态模型名称启发式推断是否支持图像输入。
@@ -232,6 +232,7 @@ func (c *OpenAIClient) Capabilities() Capabilities {
 		Vision:    c.visionEnabled(c.model),
 		Streaming: true,
 		JSONMode:  true,
+		Tools:     true,
 	}
 }
 
@@ -341,8 +342,34 @@ func (c *OpenAIClient) do(ctx context.Context, body []byte, stream bool) (*http.
 }
 
 type wireMessage struct {
-	Role    string `json:"role"`
-	Content any    `json:"content"`
+	Role       string         `json:"role"`
+	Content    any            `json:"content"`
+	ToolCalls  []wireToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string         `json:"tool_call_id,omitempty"`
+	Name       string         `json:"name,omitempty"`
+}
+
+type wireToolFunction struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Parameters  map[string]any `json:"parameters"`
+}
+
+type wireTool struct {
+	Type     string           `json:"type"`
+	Function wireToolFunction `json:"function"`
+}
+
+type wireToolCallFunction struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+type wireToolCall struct {
+	Index    int                  `json:"index,omitempty"`
+	ID       string               `json:"id,omitempty"`
+	Type     string               `json:"type,omitempty"`
+	Function wireToolCallFunction `json:"function"`
 }
 
 type chatPayload struct {
@@ -353,6 +380,8 @@ type chatPayload struct {
 	ResponseFormat *ResponseFormat `json:"response_format,omitempty"`
 	Stop           []string        `json:"stop,omitempty"`
 	Stream         bool            `json:"stream,omitempty"`
+	Tools          []wireTool      `json:"tools,omitempty"`
+	ToolChoice     string          `json:"tool_choice,omitempty"`
 }
 
 func (c *OpenAIClient) buildPayload(req Request, model string, stream bool) ([]byte, error) {
@@ -362,7 +391,13 @@ func (c *OpenAIClient) buildPayload(req Request, model string, stream bool) ([]b
 		if err != nil {
 			return nil, err
 		}
-		msgs = append(msgs, wireMessage{Role: m.Role, Content: content})
+		msgs = append(msgs, wireMessage{
+			Role:       m.Role,
+			Content:    content,
+			ToolCalls:  encodeToolCalls(m.ToolCalls),
+			ToolCallID: m.ToolCallID,
+			Name:       m.Name,
+		})
 	}
 	payload := chatPayload{
 		Model:       model,
@@ -375,7 +410,57 @@ func (c *OpenAIClient) buildPayload(req Request, model string, stream bool) ([]b
 	if req.ResponseFormat != nil && req.ResponseFormat.Type != "" {
 		payload.ResponseFormat = req.ResponseFormat
 	}
+	if len(req.Tools) > 0 {
+		tools := make([]wireTool, 0, len(req.Tools))
+		for _, t := range req.Tools {
+			tools = append(tools, wireTool{
+				Type: "function",
+				Function: wireToolFunction{
+					Name:        t.Name,
+					Description: t.Description,
+					Parameters:  t.Parameters,
+				},
+			})
+		}
+		payload.Tools = tools
+		if req.ToolChoice != "" {
+			payload.ToolChoice = req.ToolChoice
+		}
+	}
 	return json.Marshal(payload)
+}
+
+func encodeToolCalls(calls []ToolCall) []wireToolCall {
+	if len(calls) == 0 {
+		return nil
+	}
+	out := make([]wireToolCall, 0, len(calls))
+	for _, call := range calls {
+		out = append(out, wireToolCall{
+			ID:   call.ID,
+			Type: "function",
+			Function: wireToolCallFunction{
+				Name:      call.Name,
+				Arguments: call.Arguments,
+			},
+		})
+	}
+	return out
+}
+
+func decodeToolCalls(calls []wireToolCall) []ToolCall {
+	if len(calls) == 0 {
+		return nil
+	}
+	out := make([]ToolCall, 0, len(calls))
+	for _, call := range calls {
+		out = append(out, ToolCall{
+			ID:        call.ID,
+			Name:      call.Function.Name,
+			Arguments: call.Function.Arguments,
+		})
+	}
+	return out
 }
 
 func encodeContent(m Message) (any, error) {
@@ -408,10 +493,12 @@ func encodeContent(m Message) (any, error) {
 
 type wireChoice struct {
 	Message struct {
-		Content string `json:"content"`
+		Content   string         `json:"content"`
+		ToolCalls []wireToolCall `json:"tool_calls"`
 	} `json:"message"`
 	Delta struct {
-		Content string `json:"content"`
+		Content   string         `json:"content"`
+		ToolCalls []wireToolCall `json:"tool_calls"`
 	} `json:"delta"`
 	FinishReason string `json:"finish_reason"`
 }
@@ -442,6 +529,7 @@ func (c *OpenAIClient) decodeResponse(r io.Reader) (Response, error) {
 	if len(wr.Choices) > 0 {
 		out.Content = wr.Choices[0].Message.Content
 		out.FinishReason = wr.Choices[0].FinishReason
+		out.ToolCalls = decodeToolCalls(wr.Choices[0].Message.ToolCalls)
 	}
 	return out, nil
 }
@@ -461,12 +549,32 @@ func (c *OpenAIClient) fallbackJSON(raw []byte, onChunk StreamCallback) (Respons
 func (c *OpenAIClient) readSSE(ctx context.Context, r io.Reader, onChunk StreamCallback) (Response, error) {
 	var out Response
 	var content strings.Builder
+	toolCallsByIndex := make(map[int]*ToolCall)
+	collectToolCalls := func() []ToolCall {
+		if len(toolCallsByIndex) == 0 {
+			return nil
+		}
+		indices := make([]int, 0, len(toolCallsByIndex))
+		for idx := range toolCallsByIndex {
+			indices = append(indices, idx)
+		}
+		sort.Ints(indices)
+		calls := make([]ToolCall, 0, len(indices))
+		for _, idx := range indices {
+			calls = append(calls, *toolCallsByIndex[idx])
+		}
+		return calls
+	}
+	setPartial := func() {
+		out.Content = content.String()
+		out.ToolCalls = collectToolCalls()
+	}
 	done := false
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineSize)
 	for scanner.Scan() {
 		if err := ctx.Err(); err != nil {
-			out.Content = content.String()
+			setPartial()
 			return out, err
 		}
 		line := strings.TrimRight(scanner.Text(), "\r")
@@ -484,7 +592,7 @@ func (c *OpenAIClient) readSSE(ctx context.Context, r io.Reader, onChunk StreamC
 				chunk.Usage = &u
 			}
 			if err := onChunk(chunk); err != nil {
-				out.Content = content.String()
+				setPartial()
 				return out, err
 			}
 			done = true
@@ -492,11 +600,11 @@ func (c *OpenAIClient) readSSE(ctx context.Context, r io.Reader, onChunk StreamC
 		}
 		var sr wireStreamResponse
 		if err := json.Unmarshal([]byte(data), &sr); err != nil {
-			out.Content = content.String()
+			setPartial()
 			return out, fmt.Errorf("解析流式响应失败: %w", err)
 		}
 		if hasError(sr.Error) {
-			out.Content = content.String()
+			setPartial()
 			return out, c.apiErrorFromBody(http.StatusOK, []byte(data))
 		}
 		if sr.Model != "" {
@@ -509,6 +617,16 @@ func (c *OpenAIClient) readSSE(ctx context.Context, r io.Reader, onChunk StreamC
 		if len(sr.Choices) > 0 {
 			delta = sr.Choices[0].Delta.Content
 			finish = sr.Choices[0].FinishReason
+			for _, tc := range sr.Choices[0].Delta.ToolCalls {
+				call := toolCallsByIndex[tc.Index]
+				if call == nil {
+					call = &ToolCall{}
+					toolCallsByIndex[tc.Index] = call
+				}
+				call.ID += tc.ID
+				call.Name += tc.Function.Name
+				call.Arguments += tc.Function.Arguments
+			}
 		}
 		if delta != "" {
 			content.WriteString(delta)
@@ -520,18 +638,18 @@ func (c *OpenAIClient) readSSE(ctx context.Context, r io.Reader, onChunk StreamC
 			continue
 		}
 		if err := onChunk(StreamChunk{Delta: delta, FinishReason: finish, Usage: sr.Usage}); err != nil {
-			out.Content = content.String()
+			setPartial()
 			return out, err
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		out.Content = content.String()
+		setPartial()
 		if ctx.Err() != nil {
 			return out, ctx.Err()
 		}
 		return out, fmt.Errorf("读取流式响应失败: %w", err)
 	}
-	out.Content = content.String()
+	setPartial()
 	if !done {
 		if err := ctx.Err(); err != nil {
 			return out, err

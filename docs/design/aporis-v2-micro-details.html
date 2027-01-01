@@ -1,0 +1,659 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Aporis v2 · 签名级微交互细节实验室</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Microsoft YaHei", sans-serif);
+    background: transparent;
+    color: var(--foreground, #0f1115);
+    line-height: 1.5;
+    padding: 4px 0 8px 0;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .host-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .host-note { font-size: 12px; color: var(--muted-foreground, #636a78); }
+  .host-btn {
+    appearance: none;
+    border: 1px solid var(--border, #e3e6ec);
+    background: var(--card, #ffffff);
+    color: var(--muted-foreground, #636a78);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 5px 12px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: transform 120ms cubic-bezier(.22,1,.36,1), background 140ms;
+  }
+  .host-btn:hover { background: var(--accent, #f1f3f6); color: var(--accent-foreground, #0f1115); }
+  .host-btn:active { transform: scale(0.97); }
+
+  /* Scoped Apple Precision × Sunbeam Craft Tokens */
+  .lab {
+    --bg: #F7F8FA;
+    --fg: #0F1115;
+    --fg-2: #4E5563;
+    --faint: #8991A0;
+    --card: #FFFFFF;
+    --canvas: #F0F2F6;
+    --border: rgba(15, 17, 21, 0.085);
+    --flat: rgba(15, 17, 21, 0.048);
+    --flat-hover: rgba(15, 17, 21, 0.082);
+    --tech: #0071E3;
+    --tech-soft: rgba(0, 113, 227, 0.10);
+    --ok: #28A745;
+    --warn: #FF3B30;
+    --p-from: #FDFEFF;
+    --p-to: #F2F4F8;
+    --p-sheen: rgba(255, 255, 255, 0.90);
+    --p-edge: rgba(15, 17, 21, 0.085);
+    --p-hi: rgba(255, 255, 255, 0.94);
+    --p-shadow: 0 1px 2px rgba(15,17,21,0.05), 0 12px 30px -8px rgba(15,17,21,0.13);
+    --well: rgba(15, 17, 21, 0.045);
+    --well-shadow: inset 0 1px 2px rgba(15, 17, 21, 0.06);
+    --frost-bg: rgba(247, 248, 250, 0.62);
+
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    color: var(--fg);
+  }
+  @media (max-width: 720px) {
+    .lab { grid-template-columns: 1fr; }
+  }
+
+  .lab.dark {
+    --bg: #0B0C0F;
+    --fg: #F3F5F8;
+    --fg-2: #A0A7B4;
+    --faint: #676E7C;
+    --card: #14171D;
+    --canvas: #0F1116;
+    --border: rgba(255, 255, 255, 0.09);
+    --flat: rgba(255, 255, 255, 0.068);
+    --flat-hover: rgba(255, 255, 255, 0.11);
+    --tech: #2997FF;
+    --tech-soft: rgba(41, 151, 255, 0.16);
+    --ok: #30D158;
+    --warn: #FF453A;
+    --p-from: #22262F;
+    --p-to: #181B22;
+    --p-sheen: rgba(255, 255, 255, 0.09);
+    --p-edge: rgba(255, 255, 255, 0.09);
+    --p-hi: rgba(255, 255, 255, 0.14);
+    --p-shadow: 0 2px 4px rgba(0,0,0,0.35), 0 14px 36px -8px rgba(0,0,0,0.55);
+    --well: rgba(0, 0, 0, 0.30);
+    --well-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.45);
+    --frost-bg: rgba(11, 12, 15, 0.60);
+  }
+
+  .tile {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 22px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    transition: background 180ms, border-color 180ms;
+  }
+  .tile-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .tile-title { font-size: 13.5px; font-weight: 600; letter-spacing: -0.015em; }
+  .tile-sub { font-size: 11.5px; color: var(--faint); }
+
+  .pill-btn {
+    appearance: none;
+    border: 1px solid transparent;
+    background: var(--flat);
+    color: var(--fg);
+    height: 28px;
+    padding: 0 11px;
+    border-radius: 9999px;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: background 120ms, transform 120ms cubic-bezier(.22,1,.36,1);
+  }
+  .pill-btn:hover { background: var(--flat-hover); }
+  .pill-btn:active { transform: scale(0.96); }
+  .pill-btn.solid { background: var(--fg); color: var(--bg); }
+
+  /* 1. Frosted Curtain Demo */
+  .stage-box {
+    position: relative;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 14px 16px;
+    min-height: 158px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 8px;
+  }
+  .slide-inner { transition: filter 260ms cubic-bezier(.22,1,.36,1), transform 260ms cubic-bezier(.22,1,.36,1); }
+  .slide-inner.blurred { filter: blur(9px) saturate(0.7); transform: scale(0.99); user-select: none; }
+  .curtain {
+    position: absolute;
+    inset: 0;
+    background: var(--frost-bg);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 240ms cubic-bezier(.22,1,.36,1);
+  }
+  .curtain.show { opacity: 1; pointer-events: auto; }
+  .curtain-chip {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 9999px;
+    padding: 6px 14px;
+    font-size: 12px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    box-shadow: var(--p-shadow);
+  }
+  .reveal-hl {
+    padding: 3px 6px;
+    margin: 0 -6px;
+    border-radius: 6px;
+    transition: background 320ms;
+  }
+  .reveal-hl.glow { background: var(--tech-soft); }
+
+  /* 2. Precision Loupe Formula Crop */
+  .loupe-dim {
+    position: absolute;
+    inset: 0;
+    background: rgba(11, 12, 15, 0.28);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 180ms;
+  }
+  .loupe-dim.on { opacity: 1; }
+  .eq-target {
+    position: relative;
+    z-index: 2;
+    background: var(--flat);
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-family: "Cambria Math", Georgia, serif;
+    font-size: 14px;
+    transition: background 180ms, box-shadow 180ms;
+  }
+  .eq-target.locked {
+    background: var(--card);
+    box-shadow: 0 0 0 1.5px var(--tech), 0 8px 22px -6px rgba(0,113,227,0.32);
+  }
+  .corner {
+    position: absolute;
+    width: 9px;
+    height: 9px;
+    border-color: var(--tech);
+    border-style: solid;
+    opacity: 0;
+    transition: opacity 160ms, transform 180ms cubic-bezier(.22,1,.36,1);
+  }
+  .eq-target.locked .corner { opacity: 1; }
+  .c-tl { top: -4px; left: -4px; border-width: 2px 0 0 2px; border-radius: 2px 0 0 0; }
+  .c-tr { top: -4px; right: -4px; border-width: 2px 2px 0 0; border-radius: 0 2px 0 0; }
+  .c-bl { bottom: -4px; left: -4px; border-width: 0 0 2px 2px; border-radius: 0 0 0 2px; }
+  .c-br { bottom: -4px; right: -4px; border-width: 0 2px 2px 0; border-radius: 0 0 2px 0; }
+
+  .crop-dock {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 32px;
+  }
+  .crop-thumb {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 4px 10px 4px 6px;
+    font-size: 11.5px;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.06);
+    animation: popIn 200ms cubic-bezier(.22,1,.36,1);
+  }
+  .crop-mini {
+    background: var(--flat);
+    border-radius: 6px;
+    padding: 2px 6px;
+    font-family: "Cambria Math", Georgia, serif;
+    font-size: 11px;
+    color: var(--fg);
+  }
+  @keyframes popIn {
+    from { opacity: 0; transform: translateY(-6px) scale(0.92); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+
+  /* 3. Spine Scrubber + Odometer + Sightline */
+  .spine-demo {
+    position: relative;
+    display: flex;
+    gap: 12px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 14px 16px;
+    min-height: 158px;
+    align-items: stretch;
+  }
+  .spine-content {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .sightline-wrap {
+    position: relative;
+    padding-left: 10px;
+    font-size: 12.5px;
+    line-height: 1.6;
+    color: var(--fg-2);
+  }
+  .sightline-bar {
+    position: absolute;
+    left: 0;
+    top: 3px;
+    bottom: 3px;
+    width: 2px;
+    border-radius: 2px;
+    background: var(--border);
+    transition: background 180ms, box-shadow 180ms;
+  }
+  .sightline-wrap.lit .sightline-bar {
+    background: var(--tech);
+    box-shadow: 0 0 8px rgba(0, 113, 227, 0.45);
+  }
+  .sightline-wrap.lit { color: var(--fg); }
+
+  .odo {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--fg);
+    background: var(--flat);
+    padding: 4px 10px;
+    border-radius: 9999px;
+    font-weight: 600;
+  }
+  .odo-num {
+    display: inline-block;
+    transition: transform 180ms cubic-bezier(.22,1,.36,1), opacity 140ms;
+  }
+  .odo-num.bump { transform: translateY(-4px); opacity: 0.35; }
+
+  .spine-rail {
+    width: 18px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    align-items: flex-end;
+    padding: 4px 0;
+    border-left: 1px solid var(--border);
+    padding-left: 6px;
+  }
+  .tick {
+    height: 3px;
+    width: 8px;
+    border-radius: 2px;
+    background: var(--border);
+    cursor: pointer;
+    transition: width 140ms, background 140ms;
+  }
+  .tick:hover { width: 13px; background: var(--fg); }
+  .tick.asked { width: 10px; background: var(--faint); }
+  .tick.pitfall { width: 11px; background: var(--warn); }
+  .tick.current { width: 14px; background: var(--tech); }
+
+  /* 4. Shimmer Whisper + Silent Ink-Drop Ripple + / Command Popover */
+  .whisper-stage {
+    position: relative;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 14px 16px;
+    min-height: 158px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .shimmer-txt {
+    font-size: 12.5px;
+    font-weight: 500;
+    background: linear-gradient(90deg, var(--faint) 0%, var(--fg) 48%, var(--faint) 100%);
+    background-size: 220% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: shimmer 1.8s linear infinite;
+  }
+  @keyframes shimmer {
+    0% { background-position: 120% 0; }
+    100% { background-position: -120% 0; }
+  }
+
+  .kb-dot-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    color: var(--fg-2);
+    background: var(--flat);
+    padding: 5px 10px;
+    border-radius: 9999px;
+  }
+  .ripple-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--tech);
+    position: relative;
+  }
+  .ripple-dot.pulse::after {
+    content: "";
+    position: absolute;
+    inset: -2px;
+    border-radius: 50%;
+    border: 1.5px solid var(--tech);
+    animation: inkRipple 680ms cubic-bezier(.22,1,.36,1) forwards;
+  }
+  @keyframes inkRipple {
+    0% { transform: scale(1); opacity: 0.85; }
+    100% { transform: scale(3.1); opacity: 0; }
+  }
+
+  .cmd-pop {
+    position: absolute;
+    right: 14px;
+    bottom: 14px;
+    width: 210px;
+    border-radius: 18px;
+    padding: 6px;
+    border: 1px solid var(--p-edge);
+    background-color: var(--p-to);
+    background-image:
+      radial-gradient(ellipse 90% 55% at 50% 0%, var(--p-sheen), transparent 72%),
+      linear-gradient(180deg, var(--p-from), var(--p-to));
+    box-shadow: inset 0 1px 0 var(--p-hi), var(--p-shadow);
+    transform-origin: bottom right;
+    opacity: 0;
+    transform: scale(0.92) translateY(6px);
+    pointer-events: none;
+    transition: opacity 160ms cubic-bezier(.22,1,.36,1), transform 180ms cubic-bezier(.22,1,.36,1);
+    z-index: 5;
+  }
+  .cmd-pop.open { opacity: 1; transform: scale(1) translateY(0); pointer-events: auto; }
+  .cmd-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 10px;
+    border-radius: 12px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .cmd-row:hover { background: var(--flat-hover); }
+  .cmd-k { font-size: 10.5px; color: var(--faint); font-family: var(--font-mono, ui-monospace, monospace); }
+</style>
+</head>
+<body>
+
+<div class="host-bar">
+  <span class="host-note">4 组签名级微交互实机试玩（全按 120–240ms 物理节奏，播放一次即静止）</span>
+  <button class="host-btn" id="darkBtn" onclick="toggleLabDark()">切到曜石暗色</button>
+</div>
+
+<div class="lab" id="lab">
+
+  <!-- 1. Frosted Curtain -->
+  <div class="tile">
+    <div class="tile-head">
+      <div>
+        <div class="tile-title">① 检验模式 · 磨砂帘幕</div>
+        <div class="tile-sub">防透题不再切灰白报错页，毛玻璃轻覆、交卷即清澈定位</div>
+      </div>
+      <button class="pill-btn solid" id="curtainBtn" onclick="toggleCurtain()">开启检验</button>
+    </div>
+    <div class="stage-box">
+      <div class="slide-inner" id="curtainSlide">
+        <div style="font-size:11px;color:var(--faint);margin-bottom:4px;">Slide 14 · 主成分分析</div>
+        <div style="font-size:13.5px;font-weight:600;margin-bottom:6px;">最大方差视角与拉格朗日推导</div>
+        <div class="reveal-hl" id="revealLine" style="font-size:12.5px;color:var(--fg-2);line-height:1.6;">
+          最佳单位投影方向 w 使投影方差 Var(z) = wᵀΣw 最大，对应协方差矩阵最大特征值的特征向量。
+        </div>
+      </div>
+      <div class="curtain" id="curtainLayer">
+        <div class="curtain-chip">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><rect x="3.5" y="7" width="9" height="6.5" rx="1.8"/><path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7"/></svg>
+          <span>检验中 · 交卷后自动揭幕并定位出处</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 2. Precision Loupe Formula Crop -->
+  <div class="tile">
+    <div class="tile-head">
+      <div>
+        <div class="tile-title">② 精密取景器 · 公式框选</div>
+        <div class="tile-sub">压暗背景 + L 形精密角标锁定，松手落入微缩公式胶囊</div>
+      </div>
+      <button class="pill-btn" id="cropBtn" onclick="runCrop()">模拟框选公式</button>
+    </div>
+    <div class="stage-box">
+      <div class="loupe-dim" id="loupeDim"></div>
+      <div style="font-size:12px;color:var(--faint);">对约束条件构造拉格朗日函数并求导：</div>
+      <div class="eq-target" id="eqBox">
+        <span class="corner c-tl"></span><span class="corner c-tr"></span>
+        <span class="corner c-bl"></span><span class="corner c-br"></span>
+        L(w, λ) = w<sup>T</sup>Σw − λ(w<sup>T</sup>w − 1)  ⇒  Σw = λw
+      </div>
+      <div class="crop-dock" id="cropDock">
+        <span style="font-size:11.5px;color:var(--faint);">输入坞待命（点击右上按钮演示框选）</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3. Spine Scrubber + Sightline + Rolling Page -->
+  <div class="tile">
+    <div class="tile-head">
+      <div>
+        <div class="tile-title">③ 光学书脊刻度 + 引用光丝</div>
+        <div class="tile-sub">悬停 [P14] 先亮细光丝，右侧 4px 书脊浓缩整份课件足迹</div>
+      </div>
+      <span class="odo">正看 P<span class="odo-num" id="odoNum">14</span></span>
+    </div>
+    <div class="spine-demo">
+      <div class="spine-content">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <span style="font-size:12px;color:var(--faint);">悬停或点右侧刻度：</span>
+          <button class="pill-btn" onmouseenter="litSight(true)" onmouseleave="litSight(false)" onclick="jumpPage(14)">悬停 [P14]</button>
+          <button class="pill-btn" onclick="jumpPage(9)">P09 易错点</button>
+        </div>
+        <div class="sightline-wrap" id="sightWrap">
+          <span class="sightline-bar"></span>
+          <span id="sightText">第 14 页：最大方差视角保留最多区分信息（鼠标悬停上方 [P14] 看左侧蓝光丝联动）。</span>
+        </div>
+      </div>
+      <div class="spine-rail" title="书脊刻度：灰=提问过，红=未攻克易错点，蓝=当前页">
+        <div class="tick" onclick="jumpPage(3)" title="P03"></div>
+        <div class="tick asked" onclick="jumpPage(6)" title="P06 · 曾提问"></div>
+        <div class="tick pitfall" onclick="jumpPage(9)" title="P09 · 有待巩固易错点"></div>
+        <div class="tick" onclick="jumpPage(11)" title="P11"></div>
+        <div class="tick current" id="tick14" onclick="jumpPage(14)" title="P14 · 当前页"></div>
+        <div class="tick asked" onclick="jumpPage(21)" title="P21 · 曾提问"></div>
+        <div class="tick" onclick="jumpPage(28)" title="P28"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 4. Thinking Shimmer + Silent Ink-Drop + / Command Popover -->
+  <div class="tile">
+    <div class="tile-head">
+      <div>
+        <div class="tile-title">④ 静默流光 + 无声落墨 + / 浮层</div>
+        <div class="tile-sub">告别机器人工具日志，后台归并只荡一圈微光水波</div>
+      </div>
+      <div style="display:flex;gap:5px;">
+        <button class="pill-btn" onclick="runWhisper()">演示思考</button>
+        <button class="pill-btn" onclick="toggleCmd()">敲 / 菜单</button>
+      </div>
+    </div>
+    <div class="whisper-stage">
+      <div>
+        <div id="whisperLine" class="shimmer-txt">对照你上次的「KNN」笔记…</div>
+        <div id="whisperDone" style="font-size:12.5px;color:var(--fg-2);margin-top:6px;">
+          不堆满屏 JSON 工具折叠框，只用一行克制流光告诉你在翻哪页书。
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;">
+        <div class="kb-dot-wrap">
+          <span class="ripple-dot" id="kbDot"></span>
+          <span id="kbStatus">知识库 · 静默待命</span>
+        </div>
+        <span style="font-size:11px;color:var(--faint);">零打断 Toast</span>
+      </div>
+
+      <div class="cmd-pop" id="cmdPop">
+        <div class="cmd-row" onclick="toggleCmd()"><span>考考我刚才这段</span><span class="cmd-k">/quiz</span></div>
+        <div class="cmd-row" onclick="toggleCmd()"><span>换一个生活比喻</span><span class="cmd-k">/analogy</span></div>
+        <div class="cmd-row" onclick="toggleCmd()"><span>同步到右侧讲义</span><span class="cmd-k">/handout</span></div>
+        <div class="cmd-row" onclick="toggleCmd()"><span>补挂一份课件</span><span class="cmd-k">/attach</span></div>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<script>
+function toggleLabDark() {
+  const d = document.getElementById("lab").classList.toggle("dark");
+  document.getElementById("darkBtn").textContent = d ? "切到银霜浅色" : "切到曜石暗色";
+}
+
+let curtainOn = false;
+function toggleCurtain() {
+  curtainOn = !curtainOn;
+  document.getElementById("curtainSlide").classList.toggle("blurred", curtainOn);
+  document.getElementById("curtainLayer").classList.toggle("show", curtainOn);
+  document.getElementById("curtainBtn").textContent = curtainOn ? "交卷揭幕" : "开启检验";
+  if (!curtainOn) {
+    const line = document.getElementById("revealLine");
+    line.classList.add("glow");
+    setTimeout(() => line.classList.remove("glow"), 1300);
+  }
+}
+
+function runCrop() {
+  const dim = document.getElementById("loupeDim");
+  const eq = document.getElementById("eqBox");
+  const dock = document.getElementById("cropDock");
+  dim.classList.add("on");
+  eq.classList.add("locked");
+  setTimeout(() => {
+    dim.classList.remove("on");
+    eq.classList.remove("locked");
+    dock.innerHTML = `<div class="crop-thumb"><span class="crop-mini">Σw = λw</span><span>第 14 页公式已送入输入坞</span></div>`;
+  }, 620);
+}
+
+function litSight(on) {
+  document.getElementById("sightWrap").classList.toggle("lit", on);
+}
+
+const pageNotes = {
+  3: "第 03 页：课程概览与特征空间直觉。",
+  6: "第 06 页（曾提问）：为什么高维欧氏距离会失效？",
+  9: "第 09 页（易错点）：KNN 算票前必须先截断前 k 个最近邻。",
+  11: "第 11 页：特征缩放与 Z-score 标准化。",
+  14: "第 14 页：最大方差视角保留最多区分信息（悬停 [P14] 看蓝光丝）。",
+  21: "第 21 页（曾提问）：累计方差贡献率一般怎么取阈值？",
+  28: "第 28 页：本章小结与课后思考题。"
+};
+function jumpPage(p) {
+  const odo = document.getElementById("odoNum");
+  odo.classList.add("bump");
+  setTimeout(() => {
+    odo.textContent = String(p).padStart(2, "0");
+    odo.classList.remove("bump");
+  }, 110);
+  document.getElementById("sightText").textContent = pageNotes[p] || `第 ${p} 页`;
+  litSight(true);
+  setTimeout(() => litSight(false), 1100);
+}
+
+function runWhisper() {
+  const w = document.getElementById("whisperLine");
+  const d = document.getElementById("whisperDone");
+  const dot = document.getElementById("kbDot");
+  const st = document.getElementById("kbStatus");
+  const steps = ["翻阅第 14 页原文…", "对照你上次的「KNN」笔记…", "静默归并新理解至知识库…"];
+  let i = 0;
+  w.className = "shimmer-txt";
+  st.textContent = "知识库 · 静默整理中";
+  const timer = setInterval(() => {
+    w.textContent = steps[i++];
+    if (i >= steps.length) {
+      clearInterval(timer);
+      setTimeout(() => {
+        w.className = "";
+        w.style.fontSize = "12px";
+        w.style.color = "var(--faint)";
+        w.textContent = "已参考 P14 · 旧笔记「KNN」";
+        d.textContent = "思考流光退场为极轻底注，同时左栏知识库圆点只荡一圈微光水波后归于静止。";
+        dot.classList.remove("pulse");
+        void dot.offsetWidth;
+        dot.classList.add("pulse");
+        st.textContent = "知识库 · 刚刚更新「PCA」";
+      }, 650);
+    }
+  }, 700);
+}
+
+function toggleCmd() {
+  document.getElementById("cmdPop").classList.toggle("open");
+}
+</script>
+</body>
+</html>

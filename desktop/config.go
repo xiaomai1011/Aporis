@@ -108,6 +108,7 @@ type AppConfig struct {
 	EnableSemanticCheck bool              `json:"enable_semantic_check"`
 	GuardPresetOverride string            `json:"guard_preset_override"`
 	DarkMode            bool              `json:"dark_mode"`
+	ShowDevDiagnostics  bool              `json:"show_dev_diagnostics,omitempty"`
 	WebSearchEnabled    bool              `json:"web_search_enabled"`
 	WebSearchProvider   string            `json:"web_search_provider"`
 	TrustedPlugins      map[string]bool   `json:"trusted_plugins,omitempty"`
@@ -149,7 +150,8 @@ func DefaultAppConfig(configDir string) AppConfig {
 		ActivePackID:        defaultPackID,
 		EnableSemanticCheck: false,
 		GuardPresetOverride: "",
-		DarkMode:            true,
+		DarkMode:            false,
+		ShowDevDiagnostics:  false,
 		WebSearchEnabled:    true,
 		WebSearchProvider:   "auto",
 	}

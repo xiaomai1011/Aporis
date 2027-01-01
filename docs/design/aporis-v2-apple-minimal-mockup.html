@@ -1,0 +1,1293 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Aporis v2 · 苹果极简精密风格原型（Sunbeam 材质方法 × 银霜/曜石配色）</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Microsoft YaHei", sans-serif);
+    background: transparent;
+    color: var(--foreground, #0f1115);
+    line-height: 1.5;
+    padding: 4px 0 8px 0;
+    -webkit-font-smoothing: antialiased;
+    text-autospace: normal;
+  }
+
+  /* Outer Orca control bar */
+  .host-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .host-tabs, .host-ctrls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .host-btn {
+    appearance: none;
+    border: 1px solid var(--border, #e3e6ec);
+    background: var(--card, #ffffff);
+    color: var(--muted-foreground, #636a78);
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
+    padding: 6px 12px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: transform 120ms cubic-bezier(.22,1,.36,1), background 140ms, color 140ms;
+  }
+  .host-btn:hover { background: var(--accent, #f1f3f6); color: var(--accent-foreground, #0f1115); }
+  .host-btn:active { transform: scale(0.97); }
+  .host-btn.active {
+    background: var(--primary, #111318);
+    color: var(--primary-foreground, #ffffff);
+    border-color: var(--primary, #111318);
+  }
+
+  /* =========================================================
+     APORIS PRECISION PALETTE (Apple Minimalist × Sunbeam Craft)
+     Light: Silver Frost (#F7F8FA)   Dark: Space Black (#0B0C0F)
+     Zero yellow, zero warm brown, zero loud AI purple.
+     ========================================================= */
+  .ap-win {
+    --bg: #F7F8FA;
+    --fg: #0F1115;
+    --fg-2: #4E5563;
+    --faint: #8991A0;
+    --card: #FFFFFF;
+    --canvas: #F0F2F6;
+    --border: rgba(15, 17, 21, 0.085);
+
+    /* Primary action: Obsidian Monochrome (default) */
+    --prim-bg: #111318;
+    --prim-from: #22262E;
+    --prim-to: #111318;
+    --prim-fg: #FFFFFF;
+    --prim-edge: rgba(15, 17, 21, 0.28);
+    --prim-hi: rgba(255, 255, 255, 0.20);
+
+    /* Subtle precision tech highlight (Apple Cobalt, whisper-quiet) */
+    --tech: #0071E3;
+    --tech-soft: rgba(0, 113, 227, 0.10);
+    --tech-flash: rgba(0, 113, 227, 0.24);
+
+    /* Status dots ONLY (Apple system semantic) */
+    --ok: #28A745;
+    --warn: #FF3B30;
+    --neutral-dot: #9AA2B1;
+
+    /* Flat layer (zero border, zero shadow) */
+    --flat: rgba(15, 17, 21, 0.048);
+    --flat-hover: rgba(15, 17, 21, 0.078);
+    --flat-pressed: rgba(15, 17, 21, 0.115);
+    --flat-thumb: #FFFFFF;
+
+    /* Raised layer (Sunbeam physical craft in anodized silver) */
+    --r-from: #FFFFFF;
+    --r-to: #F4F6F9;
+    --r-pressed: #ECEFF4;
+    --r-edge: rgba(15, 17, 21, 0.09);
+    --r-hi: rgba(255, 255, 255, 0.96);
+    --r-shadow: 0 1px 1px rgba(15,17,21,0.04), 0 2px 6px -1px rgba(15,17,21,0.07);
+    --r-shadow-p: 0 1px 1px rgba(15,17,21,0.04);
+
+    /* Floating Raised Panel */
+    --p-from: #FDFEFF;
+    --p-to: #F2F4F8;
+    --p-sheen: rgba(255, 255, 255, 0.88);
+    --p-edge: rgba(15, 17, 21, 0.08);
+    --p-hi: rgba(255, 255, 255, 0.92);
+    --p-shadow: 0 1px 2px rgba(15,17,21,0.05), 0 12px 32px -8px rgba(15,17,21,0.12), 0 24px 48px -16px rgba(15,17,21,0.08);
+
+    /* Recessed Well */
+    --well: rgba(15, 17, 21, 0.042);
+    --well-shadow: inset 0 1px 2px rgba(15, 17, 21, 0.055);
+    --groove-hi: rgba(255, 255, 255, 0.92);
+
+    background: var(--bg);
+    color: var(--fg);
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    box-shadow: 0 1px 0 rgba(15,17,21,0.04), 0 20px 48px -16px rgba(15,17,21,0.12);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    height: 642px;
+    transition: background 180ms, color 180ms, border-color 180ms;
+  }
+
+  /* Optional Apple Blue Primary CTA finish */
+  .ap-win.blue-cta {
+    --prim-bg: #0071E3;
+    --prim-from: #1582F0;
+    --prim-to: #0066CC;
+    --prim-fg: #FFFFFF;
+    --prim-edge: rgba(0, 74, 153, 0.30);
+    --prim-hi: rgba(255, 255, 255, 0.34);
+  }
+
+  /* Space Black Obsidian Dark Mode */
+  .ap-win.dark {
+    --bg: #0B0C0F;
+    --fg: #F3F5F8;
+    --fg-2: #A0A7B4;
+    --faint: #676E7C;
+    --card: #14171D;
+    --canvas: #0F1116;
+    --border: rgba(255, 255, 255, 0.085);
+
+    /* Monochrome Platinum Primary in Dark */
+    --prim-bg: #F3F5F8;
+    --prim-from: #FFFFFF;
+    --prim-to: #E5E8EE;
+    --prim-fg: #0B0C0F;
+    --prim-edge: rgba(0, 0, 0, 0.35);
+    --prim-hi: rgba(255, 255, 255, 0.85);
+
+    --tech: #2997FF;
+    --tech-soft: rgba(41, 151, 255, 0.14);
+    --tech-flash: rgba(41, 151, 255, 0.34);
+
+    --ok: #30D158;
+    --warn: #FF453A;
+    --neutral-dot: #6E7685;
+
+    --flat: rgba(255, 255, 255, 0.065);
+    --flat-hover: rgba(255, 255, 255, 0.10);
+    --flat-pressed: rgba(255, 255, 255, 0.14);
+    --flat-thumb: #2A2E38;
+
+    --r-from: #2C313C;
+    --r-to: #22262F;
+    --r-pressed: #1D2028;
+    --r-edge: rgba(0, 0, 0, 0.45);
+    --r-hi: rgba(255, 255, 255, 0.14);
+    --r-shadow: 0 1px 1px rgba(0,0,0,0.28), 0 2px 6px -1px rgba(0,0,0,0.48);
+    --r-shadow-p: 0 1px 1px rgba(0,0,0,0.28);
+
+    --p-from: #22262F;
+    --p-to: #181B22;
+    --p-sheen: rgba(255, 255, 255, 0.09);
+    --p-edge: rgba(255, 255, 255, 0.08);
+    --p-hi: rgba(255, 255, 255, 0.13);
+    --p-shadow: 0 1px 2px rgba(0,0,0,0.36), 0 14px 36px -8px rgba(0,0,0,0.58), 0 28px 56px -16px rgba(0,0,0,0.50);
+
+    --well: rgba(0, 0, 0, 0.28);
+    --well-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.42);
+    --groove-hi: rgba(255, 255, 255, 0.09);
+
+    box-shadow: 0 1px 0 rgba(255,255,255,0.05), 0 24px 56px -16px rgba(0,0,0,0.65);
+  }
+
+  .ap-win.dark.blue-cta {
+    --prim-bg: #0A84FF;
+    --prim-from: #2997FF;
+    --prim-to: #0071E3;
+    --prim-fg: #FFFFFF;
+    --prim-edge: rgba(0, 0, 0, 0.35);
+    --prim-hi: rgba(255, 255, 255, 0.28);
+  }
+
+  /* Crisp 1.25px monochrome icons */
+  .ico {
+    width: 15px;
+    height: 15px;
+    stroke: currentColor;
+    stroke-width: 1.35;
+    fill: none;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex-shrink: 0;
+  }
+
+  /* Flat controls: borderless translucent pills */
+  .f-btn {
+    appearance: none;
+    border: 1px solid transparent;
+    background: var(--flat);
+    color: var(--fg);
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 9999px;
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    transition: background 120ms, transform 120ms cubic-bezier(.22,1,.36,1);
+  }
+  .f-btn.has-ico { padding-left: 9px; }
+  .f-btn:hover { background: var(--flat-hover); }
+  .f-btn:active { background: var(--flat-pressed); transform: scale(0.97); }
+  .f-btn.ghost { background: transparent; color: var(--fg-2); }
+  .f-btn.ghost:hover { background: var(--flat); color: var(--fg); }
+  .f-btn.ico-only { width: 32px; padding: 0; justify-content: center; }
+  .f-btn.on { background: var(--fg); color: var(--bg); }
+
+  /* Flat segmented control */
+  .seg {
+    display: inline-flex;
+    align-items: center;
+    background: var(--flat);
+    padding: 3px;
+    border-radius: 9999px;
+    gap: 2px;
+  }
+  .seg button {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--fg-2);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    height: 26px;
+    padding: 0 11px;
+    border-radius: 9999px;
+    cursor: pointer;
+    transition: background 140ms, color 140ms, transform 120ms;
+  }
+  .seg button:active { transform: scale(0.97); }
+  .seg button.active {
+    background: var(--flat-thumb);
+    color: var(--fg);
+    box-shadow: 0 1px 2px rgba(0,0,0,0.08);
+  }
+
+  /* Raised Panel: Concentric R=24 - inset 8 = r=16 */
+  .r-panel {
+    border-radius: 24px;
+    padding: 8px;
+    border: 1px solid var(--p-edge);
+    background-color: var(--p-to);
+    background-image:
+      radial-gradient(ellipse 90% 55% at 50% 0%, var(--p-sheen), transparent 72%),
+      linear-gradient(180deg, var(--p-from), var(--p-to));
+    box-shadow: inset 0 1px 0 var(--p-hi), var(--p-shadow);
+  }
+
+  .r-btn {
+    appearance: none;
+    border: 1px solid var(--r-edge);
+    background-color: var(--r-to);
+    background-image: linear-gradient(180deg, var(--r-from), var(--r-to));
+    box-shadow: inset 0 1px 0 var(--r-hi), var(--r-shadow);
+    color: var(--fg);
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 9999px;
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    transition: transform 120ms cubic-bezier(.22,1,.36,1), box-shadow 120ms;
+  }
+  .r-btn.has-ico { padding-left: 9px; }
+  .r-btn.ico-only { width: 32px; padding: 0; justify-content: center; }
+  .r-btn:active {
+    background-image: none;
+    background-color: var(--r-pressed);
+    box-shadow: var(--r-shadow-p);
+    transform: scale(0.97);
+  }
+
+  /* Single Primary Action (Obsidian / Platinum or Apple Blue) */
+  .prim-r {
+    appearance: none;
+    border: 1px solid var(--prim-edge);
+    background: linear-gradient(180deg, var(--prim-from), var(--prim-to));
+    box-shadow: inset 0 1px 0 var(--prim-hi), var(--r-shadow);
+    color: var(--prim-fg);
+    height: 32px;
+    padding: 0 15px;
+    border-radius: 9999px;
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    transition: transform 120ms cubic-bezier(.22,1,.36,1), opacity 120ms;
+  }
+  .prim-r:hover { opacity: 0.92; }
+  .prim-r:active { transform: scale(0.97); box-shadow: var(--r-shadow-p); }
+
+  .prim-f {
+    appearance: none;
+    border: 1px solid transparent;
+    background: var(--prim-bg);
+    color: var(--prim-fg);
+    height: 32px;
+    padding: 0 15px;
+    border-radius: 9999px;
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    transition: transform 120ms cubic-bezier(.22,1,.36,1), opacity 120ms;
+  }
+  .prim-f:hover { opacity: 0.9; }
+  .prim-f:active { transform: scale(0.97); }
+
+  /* Recessed Well */
+  .well {
+    background: var(--well);
+    box-shadow: var(--well-shadow), inset 0 -1px 0 var(--groove-hi);
+    border-radius: 16px;
+  }
+
+  /* Status dot ONLY */
+  .dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; display: inline-block; }
+  .dot.ok { background: var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .dot.tech { background: var(--tech); }
+  .dot.muted { background: var(--neutral-dot); }
+
+  /* App Frame */
+  .main { flex: 1; display: flex; min-height: 0; }
+
+  /* Sidebar */
+  .sidebar {
+    width: 222px;
+    flex-shrink: 0;
+    background: var(--bg);
+    border-right: 1px solid var(--border);
+    padding: 14px 12px 12px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .side-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 4px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+  }
+  .brand-glyph {
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    background: var(--fg);
+    color: var(--bg);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .nav { display: flex; flex-direction: column; gap: 3px; }
+  .nav-row {
+    height: 34px;
+    padding: 0 10px;
+    border-radius: 9999px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--fg-2);
+    cursor: pointer;
+    transition: background 120ms, color 120ms;
+  }
+  .nav-row:hover { background: var(--flat); color: var(--fg); }
+  .nav-row.active { background: var(--fg); color: var(--bg); }
+  .nav-l { display: flex; align-items: center; gap: 8px; }
+
+  .sess-group { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 3px; }
+  .group-cap { font-size: 11px; color: var(--faint); padding: 0 10px 4px 10px; font-weight: 500; }
+  .sess-row {
+    padding: 8px 10px;
+    border-radius: 12px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    transition: background 120ms;
+  }
+  .sess-row:hover { background: var(--flat); }
+  .sess-row.active { background: var(--flat-hover); }
+  .sess-name {
+    font-size: 13px;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .sess-meta { font-size: 11.5px; color: var(--faint); font-variant-numeric: tabular-nums; }
+
+  .side-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 2px 4px 0 6px;
+    font-size: 11.5px;
+    color: var(--faint);
+  }
+
+  /* Center Stage */
+  .stage {
+    flex: 1.08;
+    min-width: 0;
+    background: var(--bg);
+    display: flex;
+    flex-direction: column;
+  }
+  .topbar {
+    height: 52px;
+    padding: 0 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+  .top-title {
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .top-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+
+  .stream {
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px 28px 18px 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }
+  .turn-u {
+    align-self: flex-end;
+    max-width: 80%;
+    background: var(--flat);
+    padding: 11px 16px;
+    border-radius: 18px;
+    font-size: 13.5px;
+    line-height: 1.62;
+  }
+  .u-ref {
+    font-size: 11.5px;
+    color: var(--faint);
+    margin-bottom: 5px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .turn-t {
+    max-width: 40ic;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    font-size: 14px;
+    line-height: 1.72;
+  }
+  .math-box {
+    background: var(--flat);
+    border-radius: 14px;
+    padding: 12px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-family: "Cambria Math", "STIX Two Math", Georgia, serif;
+    font-size: 15px;
+  }
+  .cite {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: 9999px;
+    background: var(--tech-soft);
+    color: var(--tech);
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    vertical-align: 1px;
+    margin: 0 2px;
+    transition: background 120ms, color 120ms, transform 120ms;
+  }
+  .cite:hover { background: var(--tech); color: #ffffff; }
+  .cite:active { transform: scale(0.95); }
+
+  .turn-foot {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    font-size: 11.5px;
+    color: var(--faint);
+  }
+  .turn-foot .act { cursor: pointer; }
+  .turn-foot .act:hover { color: var(--fg); }
+
+  /* Floating Raised Composer Dock */
+  .dock-wrap { padding: 0 20px 16px 20px; flex-shrink: 0; }
+  .dock-well {
+    padding: 10px 14px;
+    font-size: 13.5px;
+    color: var(--fg-2);
+    min-height: 44px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .dock-attach {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--fg);
+    background: var(--flat-hover);
+    padding: 4px 10px;
+    border-radius: 9999px;
+    align-self: flex-start;
+  }
+  .dock-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 8px;
+    padding: 0 2px;
+  }
+  .dock-l { display: flex; align-items: center; gap: 6px; }
+  .ctx-pill {
+    font-size: 12px;
+    color: var(--faint);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 8px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Right Panel (Localized WebView with identical tokens) */
+  .right {
+    flex: 0.94;
+    min-width: 0;
+    background: var(--canvas);
+    border-left: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+  }
+  .right-top {
+    height: 52px;
+    padding: 0 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+  }
+  .right-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 4px 16px 16px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .sheet {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 20px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.03);
+  }
+  .sheet-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: var(--faint);
+    font-variant-numeric: tabular-nums;
+  }
+  .sheet-h { font-size: 16px; font-weight: 650; letter-spacing: -0.02em; }
+  .sheet-p {
+    font-size: 13px;
+    line-height: 1.66;
+    color: var(--fg-2);
+    padding: 4px 8px;
+    margin: 0 -8px;
+    border-radius: 8px;
+    transition: background 280ms;
+  }
+  .sheet-p.hl { background: var(--tech-soft); color: var(--fg); }
+  .sheet-p.flash { background: var(--tech-flash); color: var(--fg); }
+  .sheet-eq {
+    background: var(--flat);
+    border-radius: 12px;
+    padding: 11px 14px;
+    font-family: "Cambria Math", Georgia, serif;
+    font-size: 13.5px;
+    color: var(--fg);
+  }
+  .float-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    border-radius: 9999px;
+    padding: 5px;
+  }
+
+  /* Dynamic Handout Widget */
+  .steps { display: flex; flex-direction: column; gap: 4px; }
+  .step {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 10px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    color: var(--fg-2);
+  }
+  .step.now { background: var(--flat-hover); color: var(--fg); font-weight: 600; }
+
+  .dp-cells { display: flex; gap: 6px; }
+  .dp-cell {
+    flex: 1;
+    border-radius: 12px;
+    padding: 9px 4px;
+    text-align: center;
+    font-size: 13px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    background: var(--flat);
+    color: var(--fg-2);
+    transition: background 140ms, color 140ms;
+  }
+  .dp-cell.active { background: var(--fg); color: var(--bg); font-weight: 650; }
+  .dp-cell small { display: block; font-size: 10.5px; opacity: 0.72; margin-bottom: 2px; }
+
+  /* Knowledge Base View */
+  .kb { flex: 1; display: flex; min-height: 0; background: var(--bg); }
+  .kb-col {
+    width: 268px;
+    flex-shrink: 0;
+    border-right: 1px solid var(--border);
+    padding: 16px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    overflow-y: auto;
+  }
+  .search-f {
+    height: 36px;
+    padding: 0 12px;
+    border-radius: 9999px;
+    background: var(--flat);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--faint);
+  }
+  .kb-item {
+    padding: 11px 12px;
+    border-radius: 14px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    transition: background 120ms;
+  }
+  .kb-item:hover { background: var(--flat); }
+  .kb-item.active { background: var(--flat-hover); }
+  .kb-item-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .kb-title { font-size: 13.5px; font-weight: 600; }
+  .kb-sub { font-size: 11.5px; color: var(--faint); }
+
+  .kb-reader {
+    flex: 1;
+    overflow-y: auto;
+    padding: 26px 32px;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+  }
+  .kb-blk { display: flex; flex-direction: column; gap: 6px; max-width: 40ic; }
+  .kb-lbl { font-size: 11.5px; font-weight: 600; color: var(--faint); }
+  .kb-prose { font-size: 13.5px; line-height: 1.72; }
+  .kb-soft {
+    background: var(--flat);
+    border-radius: 14px;
+    padding: 12px 15px;
+    font-size: 13.5px;
+    line-height: 1.68;
+  }
+  .pit-row { display: flex; align-items: flex-start; gap: 9px; font-size: 13.5px; line-height: 1.68; }
+  .pit-row .dot { margin-top: 8px; }
+
+  /* VIEW 4: Apple Precision Frosted Studio Atmosphere + ONE Solid Focus Panel */
+  .empty-stage {
+    flex: 1;
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 28px;
+    background:
+      radial-gradient(ellipse 65% 58% at 20% 22%, rgba(215, 226, 242, 0.72), transparent 68%),
+      radial-gradient(ellipse 60% 56% at 80% 78%, rgba(226, 232, 240, 0.75), transparent 66%),
+      radial-gradient(ellipse 50% 45% at 75% 20%, rgba(255, 255, 255, 0.85), transparent 62%),
+      linear-gradient(135deg, #ECEFF5 0%, #F5F7FA 50%, #E6EBF3 100%);
+  }
+  .ap-win.dark .empty-stage {
+    background:
+      radial-gradient(ellipse 62% 55% at 24% 24%, rgba(41, 151, 255, 0.14), transparent 66%),
+      radial-gradient(ellipse 58% 54% at 78% 76%, rgba(148, 163, 184, 0.10), transparent 66%),
+      linear-gradient(135deg, #090A0D 0%, #0E1117 52%, #0A0C10 100%);
+  }
+  .focus-panel {
+    width: 100%;
+    max-width: 504px;
+    border-radius: 28px;
+    padding: 10px;
+    border: 1px solid var(--p-edge);
+    background-color: var(--p-to);
+    background-image:
+      radial-gradient(ellipse 90% 55% at 50% 0%, var(--p-sheen), transparent 72%),
+      linear-gradient(180deg, var(--p-from), var(--p-to));
+    box-shadow: inset 0 1px 0 var(--p-hi), var(--p-shadow);
+  }
+  .focus-inner {
+    background: var(--card);
+    border-radius: 18px; /* 28 - 10 = 18 concentric */
+    padding: 20px 20px 16px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .focus-h {
+    font-size: 21px;
+    font-weight: 600;
+    letter-spacing: -0.03em;
+    color: var(--fg);
+  }
+  .focus-input {
+    border: 1px solid var(--border);
+    background: var(--bg);
+    border-radius: 12px;
+    padding: 12px 14px;
+    font-size: 13.5px;
+    color: var(--fg-2);
+  }
+
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+
+<div class="host-bar">
+  <div class="host-tabs">
+    <button class="host-btn active" onclick="setTab('pdf', this)">① 有课件 · 对照精读</button>
+    <button class="host-btn" onclick="setTab('scratch', this)">② 零资料 · 动态讲义</button>
+    <button class="host-btn" onclick="setTab('kb', this)">③ 细知识库 · 原子卡</button>
+    <button class="host-btn" onclick="setTab('empty', this)">④ 空状态 · 极简聚焦</button>
+  </div>
+  <div class="host-ctrls">
+    <button class="host-btn" id="ctaBtn" onclick="toggleCTA()">主按钮：极简黑曜</button>
+    <button class="host-btn" id="modeBtn" onclick="toggleTheme()">切到曜石暗色</button>
+  </div>
+</div>
+
+<div class="ap-win" id="apWin">
+  <div class="main">
+    <!-- Left Sidebar (Flat Material) -->
+    <aside class="sidebar">
+      <div class="side-head">
+        <div class="brand">
+          <span class="brand-glyph">
+            <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M6 1.8L10 10.2M6 1.8L2 10.2M3.5 7.4h5"/></svg>
+          </span>
+          <span>Aporis</span>
+        </div>
+        <button class="f-btn ico-only" title="新建学习" onclick="setTab('empty', document.querySelectorAll('.host-btn')[3])">
+          <svg class="ico" viewBox="0 0 16 16"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>
+        </button>
+      </div>
+
+      <nav class="nav">
+        <div class="nav-row active" id="navDesk" onclick="setTab('pdf', document.querySelectorAll('.host-btn')[0])">
+          <span class="nav-l">
+            <svg class="ico" viewBox="0 0 16 16"><rect x="2.2" y="2.8" width="11.6" height="10.4" rx="2"/><path d="M8 2.8v10.4"/></svg>
+            <span>书桌</span>
+          </span>
+        </div>
+        <div class="nav-row" id="navKB" onclick="setTab('kb', document.querySelectorAll('.host-btn')[2])">
+          <span class="nav-l">
+            <svg class="ico" viewBox="0 0 16 16"><path d="M2.5 5.2L8 2.4l5.5 2.8L8 8 2.5 5.2z"/><path d="M2.5 8.2L8 11l5.5-2.8"/><path d="M2.5 11.2L8 14l5.5-2.8"/></svg>
+            <span>知识库</span>
+          </span>
+          <span class="dot tech" title="后台已静默更新 1 张卡片"></span>
+        </div>
+      </nav>
+
+      <div class="sess-group">
+        <div class="group-cap">最近</div>
+        <div class="sess-row active" id="rowPdf" onclick="setTab('pdf', document.querySelectorAll('.host-btn')[0])">
+          <div class="sess-name">机器学习（二）.pdf</div>
+          <div class="sess-meta">第 14 / 36 页</div>
+        </div>
+        <div class="sess-row" id="rowScratch" onclick="setTab('scratch', document.querySelectorAll('.host-btn')[1])">
+          <div class="sess-name">动态规划入门</div>
+          <div class="sess-meta">零资料 · 动态讲义</div>
+        </div>
+        <div class="sess-row">
+          <div class="sess-name">操作系统 · 进程调度</div>
+          <div class="sess-meta">第 8 / 29 页</div>
+        </div>
+      </div>
+
+      <div class="side-foot">
+        <span style="display:inline-flex;align-items:center;gap:6px;">
+          <span class="dot ok"></span><span>已同步</span>
+        </span>
+        <button class="f-btn ghost ico-only" title="设置">
+          <svg class="ico" viewBox="0 0 16 16"><path d="M2.5 5h11M2.5 11h11"/><circle cx="5.5" cy="5" r="1.6" fill="var(--bg)"/><circle cx="10.5" cy="11" r="1.6" fill="var(--bg)"/></svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- VIEW 1: With PDF -->
+    <section class="stage" id="v-pdf-c">
+      <header class="topbar">
+        <div class="top-title">机器学习（二）.pdf</div>
+        <div class="top-actions">
+          <button class="f-btn" id="quizToggle" onclick="toggleQuiz()">考考我</button>
+          <button class="f-btn ico-only on" title="原课件面板">
+            <svg class="ico" viewBox="0 0 16 16"><rect x="2.2" y="2.8" width="11.6" height="10.4" rx="2"/><path d="M9.8 2.8v10.4"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="stream">
+        <div class="turn-u">
+          <div class="u-ref">
+            <svg class="ico" style="width:12px;height:12px;" viewBox="0 0 16 16"><path d="M4 3h8v10H4z"/></svg>
+            <span>第 14 页 · 最大方差视角</span>
+          </div>
+          为什么 PCA 找主方向要“让投影后的方差尽量大”？方差大不是说明数据更乱吗？
+        </div>
+
+        <div class="turn-t">
+          <p>在日常里“方差大”像波动不稳定，但在降维压缩里，方差大代表<strong>保留下来的区分信息多</strong>。</p>
+          <p>把 13 维红酒样本想成飘在空中的点云：如果从某个角度拍一张照片，所有点挤成一团（方差趋近 0），不同红酒就彻底糊在一起；只有挑出把点拉开得最宽的视角，信息损失才最小 <span class="cite" onclick="flashPDF()">P14</span>。</p>
+          <div class="math-box">
+            <span>max<sub>‖w‖=1</sub>  w<sup>T</sup>Σw</span>
+            <span style="font-size:12px;color:var(--faint);font-family:inherit;">沿单位向量 w 的投影方差</span>
+          </div>
+          <p>约束 ‖w‖ = 1 防止靠拉长向量作弊，最终解出来恰好是协方差矩阵 Σ 最大特征值对应的特征向量 <span class="cite" onclick="flashPDF()">P14</span>。</p>
+          <div class="turn-foot">
+            <span class="act">复制</span>
+            <span class="act">换个例子</span>
+            <span style="display:inline-flex;align-items:center;gap:5px;">
+              <span class="dot ok"></span><span>已归并至「PCA 主成分分析」</span>
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Raised Floating Composer Panel -->
+      <div class="dock-wrap">
+        <div class="r-panel">
+          <div class="well dock-well">
+            <div class="dock-attach hidden" id="pdfAttach">
+              <span id="pdfAttachTxt">已附带引用</span>
+              <span style="cursor:pointer;opacity:0.6;" onclick="clearAttach()">✕</span>
+            </div>
+            <span id="pdfPromptHint">问第 14 页的任何地方，或用自己的话复述一遍…</span>
+          </div>
+          <div class="dock-bar">
+            <div class="dock-l">
+              <button class="r-btn ico-only" title="添加附件">
+                <svg class="ico" viewBox="0 0 16 16"><path d="M8 3.5v9M3.5 8h9"/></svg>
+              </button>
+              <span class="ctx-pill" id="pageIndicator">
+                <span class="dot tech"></span><span>正看 第 14 页</span>
+              </span>
+            </div>
+            <button class="prim-r">
+              <span>发送</span>
+              <svg class="ico" viewBox="0 0 16 16"><path d="M3.5 8h9M8.5 3.8L12.7 8l-4.2 4.2"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <aside class="right" id="v-pdf-r">
+      <div class="right-top">
+        <div class="seg">
+          <button class="active">原课件</button>
+          <button>动态讲义</button>
+        </div>
+        <span style="font-size:12px;color:var(--faint);font-variant-numeric:tabular-nums;">14 / 36 · 110%</span>
+      </div>
+      <div class="right-body">
+        <div class="sheet">
+          <div class="sheet-meta">
+            <span>第 4 章 · 降维与特征提取</span>
+            <span>P14</span>
+          </div>
+          <div class="sheet-h">主成分分析（PCA）的几何解释</div>
+          <div class="sheet-p">给定去中心化后的样本矩阵 X ∈ ℝ<sup>n×d</sup>，寻找单位投影方向 w，使投影点 z<sub>i</sub> = w<sup>T</sup>x<sub>i</sub> 尽可能保留原始样本结构。</div>
+          <div class="sheet-p hl" id="pdfCiteTarget">等价原则（最大方差视角）：最佳投影方向应当使投影后样本的方差 Var(z) = w<sup>T</sup>Σw 达到最大，从而保留最多的原始区分信息。</div>
+          <div class="sheet-eq">L(w, λ) = w<sup>T</sup>Σw − λ(w<sup>T</sup>w − 1)  ⇒  Σw = λw</div>
+        </div>
+
+        <div class="r-panel float-bar">
+          <div style="display:flex;gap:6px;">
+            <button class="r-btn has-ico" onclick="setAttach('引用第 14 页：最大方差视角 → 保留最多区分信息')">
+              <svg class="ico" viewBox="0 0 16 16"><path d="M3 4.5h10M3 8h7M3 11.5h5"/></svg>
+              <span>问这句</span>
+            </button>
+            <button class="r-btn has-ico" onclick="setAttach('框选公式截图：L(w, λ) = wᵀΣw − λ(wᵀw − 1)')">
+              <svg class="ico" viewBox="0 0 16 16"><path d="M3 5.5V3h2.5M10.5 3H13v2.5M13 10.5V13h-2.5M5.5 13H3v-2.5"/></svg>
+              <span>框选公式</span>
+            </button>
+          </div>
+          <span style="font-size:11.5px;color:var(--faint);padding-right:10px;">PDF.js 双向桥</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- VIEW 2: Zero Material -->
+    <section class="stage hidden" id="v-scr-c">
+      <header class="topbar">
+        <div class="top-title">动态规划入门</div>
+        <div class="top-actions">
+          <button class="f-btn">补挂课件</button>
+          <button class="f-btn">考考我</button>
+        </div>
+      </header>
+
+      <div class="stream">
+        <div class="turn-u">没有课件，我想从零搞明白动态规划，为什么老写不出状态转移方程？</div>
+        <div class="turn-t">
+          <p>先别背定义。看最直接的例子：爬楼梯每次迈 1 步或 2 步，问走到第 5 级有几种走法。</p>
+          <p>写不出来通常是因为想从第 1 级一路往后穷举。动态规划正好反过来——<strong>只盯最后一步</strong>：站上第 5 级的前一步，只可能是从第 4 级迈 1 步，或从第 3 级迈 2 步。</p>
+          <p>拖一下右边讲义里的步骤滑块，直接看每个小格子怎么用前两格拼出来。</p>
+          <div class="turn-foot">
+            <span style="display:inline-flex;align-items:center;gap:5px;"><span class="dot ok"></span><span>已核实 · CLRS 第 15 章</span></span>
+            <span class="act">换一道题</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="dock-wrap">
+        <div class="r-panel">
+          <div class="well dock-well">继续追问，或直接拖入一份 PDF 切到对照精读…</div>
+          <div class="dock-bar">
+            <span class="ctx-pill"><span class="dot tech"></span><span>路线 · 第 2 / 4 步</span></span>
+            <button class="prim-r">
+              <span>发送</span>
+              <svg class="ico" viewBox="0 0 16 16"><path d="M3.5 8h9M8.5 3.8L12.7 8l-4.2 4.2"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <aside class="right hidden" id="v-scr-r">
+      <div class="right-top">
+        <div class="seg">
+          <button class="active">动态讲义</button>
+          <button>原课件</button>
+        </div>
+        <span style="font-size:12px;color:var(--faint);">随对话更新</span>
+      </div>
+      <div class="right-body">
+        <div class="sheet">
+          <div class="sheet-meta"><span>路线</span><span>4 步</span></div>
+          <div class="steps">
+            <div class="step"><span class="dot ok"></span><span>1. 为什么暴力递归会重复计算</span></div>
+            <div class="step now"><span class="dot tech"></span><span>2. 只盯最后一步：写出状态转移</span></div>
+            <div class="step"><span class="dot muted"></span><span>3. 边界条件与填表顺序</span></div>
+            <div class="step"><span class="dot muted"></span><span>4. 换题实战：硬币凑零钱</span></div>
+          </div>
+        </div>
+
+        <div class="sheet">
+          <div class="sheet-meta">
+            <span>交互图示 · 爬楼梯填表</span>
+            <span id="dpCap" style="color:var(--fg);font-weight:600;">dp[4] = 5</span>
+          </div>
+          <div class="dp-cells" id="dpRow">
+            <div class="dp-cell"><small>dp[1]</small>1</div>
+            <div class="dp-cell"><small>dp[2]</small>2</div>
+            <div class="dp-cell"><small>dp[3]</small>3</div>
+            <div class="dp-cell active"><small>dp[4]</small>5</div>
+            <div class="dp-cell"><small>dp[5]</small>–</div>
+          </div>
+          <input type="range" min="3" max="5" value="4" oninput="stepDP(this.value)" style="width:100%;accent-color:var(--tech);" />
+          <div id="dpNote" style="font-size:12.5px;color:var(--fg-2);line-height:1.6;">
+            dp[4] = dp[3] + dp[2] = 3 + 2 = 5。只看最后那一脚是从哪两格踩上来的。
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- VIEW 3: Knowledge Base -->
+    <section class="kb hidden" id="v-kb">
+      <div class="kb-col">
+        <div class="search-f">
+          <svg class="ico" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L13.5 13.5"/></svg>
+          <span>搜索概念、比喻或易错点…</span>
+        </div>
+
+        <div class="seg" style="width:100%;justify-content:space-between;">
+          <button class="active" style="flex:1;">全部</button>
+          <button style="flex:1;">待巩固</button>
+          <button style="flex:1;">已过关</button>
+        </div>
+
+        <div class="kb-item active" onclick="pickCard(0, this)">
+          <div class="kb-item-top">
+            <span class="kb-title">PCA 主成分分析</span>
+            <span class="dot warn" title="有待巩固易错点"></span>
+          </div>
+          <div class="kb-sub">机器学习 · 归并自 2 次会话</div>
+        </div>
+
+        <div class="kb-item" onclick="pickCard(1, this)">
+          <div class="kb-item-top">
+            <span class="kb-title">KNN 邻近决策</span>
+            <span class="dot ok" title="独立做题过关"></span>
+          </div>
+          <div class="kb-sub">机器学习 · 12-27 独立过关</div>
+        </div>
+
+        <div class="kb-item" onclick="pickCard(2, this)">
+          <div class="kb-item-top">
+            <span class="kb-title">动态规划 · 状态转移</span>
+            <span class="dot muted" title="自己复述过"></span>
+          </div>
+          <div class="kb-sub">算法基础 · 零资料起手</div>
+        </div>
+      </div>
+
+      <div class="kb-reader" id="kbPane"></div>
+    </section>
+
+    <!-- VIEW 4: Empty State (Apple Frosted Silver/Obsidian Stage + ONE Solid Focus Panel) -->
+    <section class="empty-stage hidden" id="v-empty">
+      <div class="focus-panel">
+        <div class="focus-inner">
+          <div class="focus-h">今天从哪里开始</div>
+          <div class="focus-input">直接输入一个想从零学的主题，或把 PDF 拖到这个窗口里…</div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:2px;">
+            <div style="display:flex;gap:6px;">
+              <button class="f-btn has-ico">
+                <svg class="ico" viewBox="0 0 16 16"><path d="M8 11V3.5M5 6.5L8 3.5l3 3M3 12.5h10"/></svg>
+                <span>选择课件</span>
+              </button>
+              <button class="f-btn" onclick="setTab('kb', document.querySelectorAll('.host-btn')[2])">打开知识库</button>
+            </div>
+            <button class="prim-f" onclick="setTab('scratch', document.querySelectorAll('.host-btn')[1])">
+              <span>开始</span>
+              <svg class="ico" viewBox="0 0 16 16"><path d="M3.5 8h9M8.5 3.8L12.7 8l-4.2 4.2"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<script>
+const kbData = [
+  {
+    title: "PCA 主成分分析",
+    dot: "warn",
+    state: "有待巩固易错点 · 最近复述 12-30",
+    src: "机器学习（二）.pdf 第 14–16 页 · 合并自「特征缩放」会话",
+    core: "在满足 ‖w‖ = 1 的条件下，寻找使投影方差 wᵀΣw 最大的正交方向；本质是保留最大区分信息量，不使用类别标签。使用前必须中心化，量纲差异大时需先标准化。",
+    mine: "“13 维红酒就是空中一团点，PCA 就是找个拍照角度让这些点拉开得最宽，不要挤成一团糊掉。”",
+    pitfall: "曾把 PCA 误当成“利用标签把类分开”（与 LDA 混淆）；也漏掉过“未做标准化导致大数值特征主导主成分”的前提。",
+    links: ["协方差矩阵与特征值", "数据标准化", "LDA 线性判别"]
+  },
+  {
+    title: "KNN 邻近决策",
+    dot: "ok",
+    state: "独立过关 · 12-27 变题验证通过",
+    src: "机器学习（二）.pdf 第 9–12 页",
+    core: "无显式训练阶段，预测时计算目标点与已知样本的距离，取最近的 k 个邻居投票决定类别。距离对特征尺度敏感，k 过小易过拟合、过大易欠拟合。",
+    mine: "“像搬进新小区，看离你最近的 k 个邻居大多是干嘛的，就先猜自己属于那一类。”",
+    pitfall: "此前手工算票时误把全部 5 个样本都计入投票，未先截断前 k=3 个最近邻（12-27 变题已独立修正）。",
+    links: ["欧氏距离", "过拟合与欠拟合", "KD-Tree"]
+  },
+  {
+    title: "动态规划 · 状态转移",
+    dot: "muted",
+    state: "自己复述过 · 尚未独立做题",
+    src: "零资料起手 · 核实来源：CLRS 第 15 章",
+    core: "将大问题拆为重叠子问题，通过“只盯最后一步怎么到达当前状态”写出递推关系，并缓存子问题答案避免重复计算。",
+    mine: "“别从开头一路往后硬想全过程，站在终点往回看最后那一脚是从哪两格踩上来的就行。”",
+    pitfall: "暂无错题记录；下一步检验能否独立写出硬币凑零钱的转移方程与边界。",
+    links: ["记忆化搜索", "贪心算法"]
+  }
+];
+
+function renderKB(i) {
+  const c = kbData[i];
+  document.getElementById("kbPane").innerHTML = `
+    <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:14px;max-width:40ic;">
+      <div>
+        <div style="font-size:20px;font-weight:650;letter-spacing:-0.025em;">${c.title}</div>
+        <div style="font-size:12px;color:var(--faint);margin-top:4px;display:flex;align-items:center;gap:6px;">
+          <span class="dot ${c.dot}"></span><span>${c.state}</span>
+        </div>
+      </div>
+      <button class="prim-f">考考我</button>
+    </div>
+
+    <div class="kb-blk">
+      <div class="kb-lbl">核心与边界 · ${c.src}</div>
+      <div class="kb-prose">${c.core}</div>
+    </div>
+
+    <div class="kb-blk">
+      <div class="kb-lbl">我自己的理解</div>
+      <div class="kb-soft">${c.mine}</div>
+    </div>
+
+    <div class="kb-blk">
+      <div class="kb-lbl">易错点</div>
+      <div class="pit-row">
+        <span class="dot ${c.dot === 'ok' ? 'ok' : 'warn'}"></span>
+        <span>${c.pitfall}</span>
+      </div>
+    </div>
+
+    <div class="kb-blk">
+      <div class="kb-lbl">关联概念</div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:2px;">
+        ${c.links.map(l => `<button class="f-btn" style="height:28px;font-size:12px;">${l}</button>`).join("")}
+      </div>
+    </div>
+
+    <div style="display:flex;gap:8px;padding-top:4px;">
+      <button class="f-btn">编辑卡片</button>
+      <button class="f-btn ghost">打开本地 Markdown</button>
+    </div>
+  `;
+}
+
+function pickCard(i, el) {
+  document.querySelectorAll(".kb-item").forEach(x => x.classList.remove("active"));
+  el.classList.add("active");
+  renderKB(i);
+}
+
+function setTab(name, btn) {
+  document.querySelectorAll(".host-tabs .host-btn").forEach(b => b.classList.remove("active"));
+  if (btn) btn.classList.add("active");
+
+  ["v-pdf-c","v-pdf-r","v-scr-c","v-scr-r","v-kb","v-empty"].forEach(id => {
+    document.getElementById(id).classList.add("hidden");
+  });
+
+  document.getElementById("navDesk").classList.toggle("active", name !== "kb");
+  document.getElementById("navKB").classList.toggle("active", name === "kb");
+  document.getElementById("rowPdf").classList.toggle("active", name === "pdf");
+  document.getElementById("rowScratch").classList.toggle("active", name === "scratch");
+
+  if (name === "pdf") {
+    document.getElementById("v-pdf-c").classList.remove("hidden");
+    document.getElementById("v-pdf-r").classList.remove("hidden");
+  } else if (name === "scratch") {
+    document.getElementById("v-scr-c").classList.remove("hidden");
+    document.getElementById("v-scr-r").classList.remove("hidden");
+  } else if (name === "kb") {
+    document.getElementById("v-kb").classList.remove("hidden");
+  } else {
+    document.getElementById("v-empty").classList.remove("hidden");
+  }
+}
+
+function toggleTheme() {
+  const dark = document.getElementById("apWin").classList.toggle("dark");
+  document.getElementById("modeBtn").textContent = dark ? "切到银霜浅色" : "切到曜石暗色";
+}
+
+function toggleCTA() {
+  const blue = document.getElementById("apWin").classList.toggle("blue-cta");
+  document.getElementById("ctaBtn").textContent = blue ? "主按钮：苹果澄蓝" : "主按钮：极简黑曜";
+}
+
+function flashPDF() {
+  const el = document.getElementById("pdfCiteTarget");
+  el.classList.remove("flash");
+  void el.offsetWidth;
+  el.classList.add("flash");
+  setTimeout(() => el.classList.remove("flash"), 1300);
+}
+
+function setAttach(t) {
+  document.getElementById("pdfAttachTxt").textContent = t;
+  document.getElementById("pdfAttach").classList.remove("hidden");
+}
+function clearAttach() {
+  document.getElementById("pdfAttach").classList.add("hidden");
+}
+
+let quiz = false;
+function toggleQuiz() {
+  quiz = !quiz;
+  const b = document.getElementById("quizToggle");
+  b.classList.toggle("on", quiz);
+  b.textContent = quiz ? "退出检验" : "考考我";
+  document.getElementById("pageIndicator").innerHTML = quiz
+    ? '<span class="dot warn"></span><span>检验中 · 原课件已暂隐藏</span>'
+    : '<span class="dot tech"></span><span>正看 第 14 页</span>';
+  document.getElementById("pdfPromptHint").textContent = quiz
+    ? "写下你的思路作答，需要时可要温和提示…"
+    : "问第 14 页的任何地方，或用自己的话复述一遍…";
+}
+
+function stepDP(v) {
+  const n = Number(v);
+  const map = { 3: ["1","2","3","–","–"], 4: ["1","2","3","5","–"], 5: ["1","2","3","5","8"] };
+  const notes = {
+    3: "dp[3] = dp[2] + dp[1] = 2 + 1 = 3。迈上第 3 级只看第 2 级和第 1 级。",
+    4: "dp[4] = dp[3] + dp[2] = 3 + 2 = 5。只看最后那一脚是从哪两格踩上来的。",
+    5: "dp[5] = dp[4] + dp[3] = 5 + 3 = 8。完全不需要重算前面怎么走的。"
+  };
+  document.getElementById("dpCap").textContent = `dp[${n}] = ${map[n][n-1]}`;
+  document.getElementById("dpNote").textContent = notes[n];
+  document.querySelectorAll("#dpRow .dp-cell").forEach((cell, idx) => {
+    cell.classList.toggle("active", idx + 1 === n);
+    cell.innerHTML = `<small>dp[${idx+1}]</small>${map[n][idx]}`;
+  });
+}
+
+renderKB(0);
+</script>
+</body>
+</html>

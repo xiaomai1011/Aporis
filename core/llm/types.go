@@ -14,6 +14,7 @@ const (
 	RoleSystem    = "system"
 	RoleUser      = "user"
 	RoleAssistant = "assistant"
+	RoleTool      = "tool"
 )
 
 // ContentPartType 表示多模态消息片段类型。
@@ -48,6 +49,20 @@ func ImageURLPart(url string) ContentPart {
 	return ContentPart{Type: PartImage, ImageURL: url}
 }
 
+// ToolDefinition 描述可提供给模型的函数工具。
+type ToolDefinition struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Parameters  map[string]any `json:"parameters"`
+}
+
+// ToolCall 表示模型发起的一次工具调用。
+type ToolCall struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"` // JSON string
+}
+
 // DataURL 返回图像可直接用于 OpenAI 兼容接口的 URL。
 // 若已设置 ImageURL 则原样返回；否则将 ImageData 编码为 data:<mime>;base64,...。
 func (p ContentPart) DataURL() (string, error) {
@@ -65,14 +80,27 @@ func (p ContentPart) DataURL() (string, error) {
 
 // Message 是发送给模型的一条消息。
 type Message struct {
-	Role    string
-	Content string
-	Parts   []ContentPart
+	Role       string
+	Content    string
+	Parts      []ContentPart
+	ToolCalls  []ToolCall
+	ToolCallID string
+	Name       string
 }
 
 func SystemMessage(content string) Message    { return Message{Role: RoleSystem, Content: content} }
 func UserMessage(content string) Message      { return Message{Role: RoleUser, Content: content} }
 func AssistantMessage(content string) Message { return Message{Role: RoleAssistant, Content: content} }
+
+// ToolResultMessage 构造工具执行结果消息。
+func ToolResultMessage(toolCallID, name, content string) Message {
+	return Message{Role: RoleTool, Content: content, ToolCallID: toolCallID, Name: name}
+}
+
+// AssistantToolCallsMessage 构造携带工具调用的助手消息。
+func AssistantToolCallsMessage(content string, calls []ToolCall) Message {
+	return Message{Role: RoleAssistant, Content: content, ToolCalls: calls}
+}
 
 // UserMultimodalMessage 构造包含文本/图像片段的多模态用户消息。
 func UserMultimodalMessage(parts ...ContentPart) Message {
@@ -126,6 +154,8 @@ type Request struct {
 	MaxTokens      int
 	ResponseFormat *ResponseFormat
 	Stop           []string
+	Tools          []ToolDefinition
+	ToolChoice     string
 }
 
 // HasImages 报告请求中是否包含图像输入。
@@ -144,6 +174,7 @@ type Response struct {
 	Model        string
 	FinishReason string
 	Usage        Usage
+	ToolCalls    []ToolCall
 }
 
 // StreamChunk 是流式响应中的增量片段。
@@ -162,6 +193,7 @@ type Capabilities struct {
 	Vision    bool
 	Streaming bool
 	JSONMode  bool
+	Tools     bool
 }
 
 // Provider 统一隔离不同模型供应商的调用接口。

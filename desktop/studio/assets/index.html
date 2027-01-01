@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Aporis Studio</title>
+<link rel="stylesheet" href="vendor/katex.min.css" />
+<link rel="stylesheet" href="studio.css" />
+</head>
+<body>
+<div class="studio" id="studioRoot">
+  <!-- Unified top bar -->
+  <header class="studio-top">
+    <div class="seg" id="modeSeg" role="tablist">
+      <button id="tabPdf" class="active" data-mode="pdf">原课件</button>
+      <button id="tabHandout" data-mode="handout">动态讲义</button>
+    </div>
+
+    <div class="top-right">
+      <span class="telemetry" id="telemetry">准备就绪</span>
+      <div class="zoom-group" id="pdfTools">
+        <button class="f-btn ico-only" id="zoomOutBtn" title="缩小">
+          <svg class="ico" viewBox="0 0 16 16"><path d="M3.5 8h9"/></svg>
+        </button>
+        <button class="f-btn ico-only" id="zoomInBtn" title="放大">
+          <svg class="ico" viewBox="0 0 16 16"><path d="M8 3.5v9M3.5 8h9"/></svg>
+        </button>
+        <button class="f-btn has-ico" id="cropToggleBtn" title="框选公式或图表截图提问">
+          <svg class="ico" viewBox="0 0 16 16"><path d="M3 5.5V3h2.5M10.5 3H13v2.5M13 10.5V13h-2.5M5.5 13H3v-2.5"/></svg>
+          <span>框选公式</span>
+        </button>
+      </div>
+      <div class="more-wrap">
+        <button class="f-btn ghost ico-only" id="moreBtn" title="更多">
+          <svg class="ico" viewBox="0 0 16 16"><circle cx="4" cy="8" r="0.9"/><circle cx="8" cy="8" r="0.9"/><circle cx="12" cy="8" r="0.9"/></svg>
+        </button>
+        <div class="more-menu hidden" id="moreMenu">
+          <button class="menu-row" id="menuTextFallback">提取文本（解析排查）</button>
+          <button class="menu-row" id="menuZoomReset">重置缩放 100%</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main studio stage -->
+  <div class="stage-wrap">
+    <!-- PDF Mode -->
+    <main class="pdf-pane" id="pdfPane">
+      <div class="pdf-empty hidden" id="pdfEmpty">
+        <div class="empty-card">
+          <div class="empty-title">当前主题尚未挂接原课件</div>
+          <div class="empty-sub">直接把 PDF 拖进窗口即可对照精读，或切到上方「动态讲义」查看实时路线与公式。</div>
+        </div>
+      </div>
+      <div class="pdf-scroll" id="pdfScroll">
+        <div class="pdf-pages" id="pdfPages"></div>
+      </div>
+      <!-- Precision Loupe Crop Overlay -->
+      <div class="loupe-overlay hidden" id="loupeOverlay">
+        <div class="loupe-hint" id="loupeHint">拖动框选任意公式或图表 · 按 Esc 取消</div>
+        <div class="loupe-box hidden" id="loupeBox">
+          <span class="corner c-tl"></span><span class="corner c-tr"></span>
+          <span class="corner c-bl"></span><span class="corner c-br"></span>
+        </div>
+      </div>
+      <!-- 4px Optical Spine Scrubber -->
+      <aside class="spine-rail hidden" id="spineRail" title="书脊刻度：灰=提问过 · 红=待巩固易错点 · 蓝=当前页"></aside>
+      <!-- Floating Raised Text Selection Action Bar -->
+      <div class="r-panel sel-bar hidden" id="selBar">
+        <button class="r-btn has-ico" id="selAskBtn">
+          <svg class="ico" viewBox="0 0 16 16"><path d="M3 4.5h10M3 8h7M3 11.5h5"/></svg>
+          <span>问这句</span>
+        </button>
+        <button class="r-btn has-ico" id="selPitfallBtn">
+          <svg class="ico" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.2"/><path d="M8 5.2v3.3M8 10.6v.4"/></svg>
+          <span>记入易错点</span>
+        </button>
+      </div>
+    </main>
+
+    <!-- Dynamic Handout Mode -->
+    <main class="handout-pane hidden" id="handoutPane">
+      <div class="handout-scroll" id="handoutScroll"></div>
+    </main>
+
+    <!-- Extracted Text Fallback (under overflow menu) -->
+    <main class="text-pane hidden" id="textPane">
+      <div class="sheet">
+        <div class="sheet-meta">
+          <span>提取文本（仅作 PDF 解析异常时排查）</span>
+          <button class="f-btn" id="backToPdfBtn">返回原课件</button>
+        </div>
+        <pre class="extracted-pre" id="extractedPre"></pre>
+      </div>
+    </main>
+
+    <!-- Signature Micro-Interaction #1: Frosted Glass Curtain (Quiz Mode) -->
+    <div class="curtain" id="curtainLayer" aria-hidden="true">
+      <div class="curtain-chip">
+        <svg class="ico" viewBox="0 0 16 16"><rect x="3.5" y="7" width="9" height="6.5" rx="1.8"/><path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7"/></svg>
+        <span id="curtainMsg">检验中 · 交卷后自动揭幕并定位出处</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="vendor/pdf.min.js"></script>
+<script src="vendor/katex.min.js"></script>
+<script src="studio.js"></script>
+</body>
+</html>

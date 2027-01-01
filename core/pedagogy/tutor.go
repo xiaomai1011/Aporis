@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -55,6 +56,8 @@ type Tutor struct {
 	cfg       TutorConfig
 	assembler *hctx.Assembler
 	guard     *guardrail.Guard
+	distillMu sync.Mutex
+	compactMu sync.Mutex
 }
 
 // NewTutor 校验配置并构造教学编排器。

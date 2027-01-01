@@ -12,6 +12,7 @@ type MockReply struct {
 	Content      string
 	FinishReason string
 	Usage        Usage
+	ToolCalls    []ToolCall
 	Err          error
 }
 
@@ -90,6 +91,7 @@ func (p *MockProvider) respond(ctx context.Context, req Request) (Response, erro
 		Model:        req.Model,
 		FinishReason: reply.FinishReason,
 		Usage:        reply.Usage,
+		ToolCalls:    reply.ToolCalls,
 	}
 	if resp.FinishReason == "" {
 		resp.FinishReason = "stop"

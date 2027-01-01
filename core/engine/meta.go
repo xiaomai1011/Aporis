@@ -15,11 +15,11 @@ const (
 	// BrandName 是产品品牌名。
 	BrandName = "Aporis"
 	// AppTagline 是品牌副标题。
-	AppTagline = "Local Learning Harness"
+	AppTagline = "Local Study Desk"
 	// AppName 是应用与 CLI 的共享名称。
 	AppName = "aporis"
 	// AppVersion 是当前阶段版本号。
-	AppVersion = "0.7.0-mvp"
+	AppVersion = "2.0-prototype"
 	// DefaultAgentSpecPath 是默认 Agent 行为规范文件路径。
 	DefaultAgentSpecPath = "agent.md"
 )

@@ -1,43 +1,43 @@
 # Aporis
 
-Aporis 是一款围绕个人课件学习的 AI 私人老师。当前开发版支持导入资料、导入后主动导览、自由提问、学习笔记、同一资料内跨知识点续学和自愿练习。
+> **归档说明**：这是一个关于“本地 AI 学习书桌”的个人实验性雏形，目前已停止迭代，仅整理上传至 GitHub 留作纪念。
+>
+> 目前开源社区里已经有完成度高得多的同类工具，这个项目本身仍有很多不完善之处，继续投入精力死磕意义不大，因此停在当前原型状态做一次完整收口。
 
-**接手开发先读 [AGENTS.md](AGENTS.md)**，里面有开发工作树、分工、首批任务、实测起点和交付方式。[产品方案](docs/product.md)列出了目标体验和当前差距。首批实测见[验收清单](docs/tutor_acceptance.md#首批实测记录)。同课程多资料衔接、长期记忆和可逆压缩尚待后续开发。
+---
 
-## 在本机开始
+## 这个小实验试了什么
 
-在对话框按 Enter 发送，Shift+Enter 换行。老师回答时输入新问题，按 Ctrl+Enter 或点「插话」可停止本轮回答并立即发送新问题。这时单按 Enter 会保留草稿。练习作答区仍可用 Enter 换行，Ctrl+Enter 按当前规则提交或保存草稿。
+一次用纯 Go（零 CGO、不依赖 Python / Node 运行时）做轻量本地桌面学习工具的尝试，探索了以下几个想法：
 
-首次试用可以用 Mock 模型载入示例。若需完全离线，请同时在设置中关闭联网查证。要使用自己的模型，在设置中选择 OpenAI 兼容服务或本地 Ollama。使用在线模型时，完成当前任务所需的内容会发给所选模型服务。
+- **粗会话 × 细知识库**：导入一份资料就是一条连续对话（本地托管副本），也支持零资料新建主题起步；后台尝试异步提炼原子概念卡并镜像为本地 Obsidian Markdown。
+- **单 `.exe` 混合界面**：用 `Go + MyGo` 原生画侧栏和对话流，右侧复用单个内嵌 WebView2 放离线 PDF.js 预览和动态讲义。
+- **按需自测与基础护栏**：平时自由对话，需要时再切换小测模式（带简单的防透题遮罩、联网脱敏检查和受限 Starlark 沙箱）。
 
-可导入 Markdown、纯文本、常见源码、文字型 PDF 和 Word docx。图片支持 PNG、JPEG、GIF、WebP 和剪贴板截图。图片识别需要支持视觉的模型。扫描页缺少可提取文本时，请检查导入提示。
+---
 
-Windows 默认将设置、学习库和笔记保存在 %APPDATA%\Aporis。笔记目录可以指向 Obsidian 仓库。遇到启动或导入错误，先查[故障排查](docs/lessons_and_troubleshooting.md)。
+## 本地运行与构建（留档参考）
 
-## 从源码运行
+环境：Go `1.27+`，纯 Go 零 CGO。
 
-在仓库根目录打开 PowerShell。Go 版本见 go.mod。
+```powershell
+$env:CGO_ENABLED = '0'
 
-    $env:CGO_ENABLED='0'
-    go run ./cmd/harness-cli doctor
-    go run ./desktop
+# 环境检查与本地单测
+go run ./cmd/harness-cli doctor
+go vet ./...
+go test -count=1 -timeout 180s ./...
 
-Windows 上直接运行或编译时，课件栏提供提取文本和“打开 PDF”。需要内嵌预览时使用下面的构建命令。它只在临时副本中修正 MyGo v0.11.1 退出时未释放 WebView2 环境的问题，保留原有模块缓存。
+# 构建 Windows 单文件原型（不修改全局 Go 模块缓存）
+go run ./tools/build-windows.go -o bin/Aporis-v2-prototype.exe
+```
 
-    go run ./tools/build-windows.go -o bin/Aporis.exe
-    go build -o bin/harness-cli.exe ./cmd/harness-cli
-    go vet ./...
-    go test ./...
+运行后首次可用内置 Mock 体验；如需接入模型，可在设置中填写 OpenAI 兼容接口或本地 Ollama（密钥保存在系统凭据库，本地数据默认位于 Windows `%APPDATA%\Aporis`）。
 
-## 文档入口
+---
 
-| 想了解什么 | 从这里开始 |
-| --- | --- |
-| 产品目标、交互、记忆、压缩与实现阶段 | [产品方案](docs/product.md) |
-| 首批 S1–S8、专项测试和交付证据 | [验收清单](docs/tutor_acceptance.md) |
-| 代码入口、存储、当前限制和改造建议 | [架构与存储](docs/architecture.md) |
-| 正式练习、出题和评分 | [护栏与评测](docs/guardrail_and_eval.md) · [出题规范](docs/item_writing_guide.md) |
-| 插件与导师规则 | [插件协议](docs/plugin_protocol.md) · [默认教学规则](agent.md) |
-| 已知问题、历史故障与项目沿革 | [故障排查与开发实录](docs/lessons_and_troubleshooting.md) |
+## 仓库里的历史记录
 
-[历史交互样稿](docs/learning_workspace/OPEN.html)及同目录的离线实验仅供回顾。当前产品设计统一维护在 [docs/product.md](docs/product.md)。
+- **v1 早期原型归档**：分支 `archive/v1-rc5` / 标签 `v1.0-rc5-archive`
+- **v2 雏形归档**：当前 `main` / 标签 `v2-archive`
+- **过程文档**：[v2 设计草稿](docs/v2_blueprint.md) · [界面原型参考](docs/design/aporis-v2-apple-minimal-mockup.html) · [架构记录](docs/architecture.md) · [测试记录](docs/tutor_acceptance.md) · [踩坑笔记](docs/lessons_and_troubleshooting.md)

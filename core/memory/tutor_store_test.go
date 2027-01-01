@@ -118,8 +118,8 @@ func TestLegacyV1MigrationToV3PreservesDataWithoutFabricatedEvidence(t *testing.
 	if err := st.db.QueryRow(`SELECT COUNT(1), COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&versions, &maxVersion); err != nil {
 		t.Fatalf("查询迁移版本失败: %v", err)
 	}
-	if versions != 3 || maxVersion != 3 {
-		t.Fatalf("应顺序记录 v1/v2/v3，got versions=%d max=%d", versions, maxVersion)
+	if versions != 5 || maxVersion != 5 {
+		t.Fatalf("应顺序记录 v1/v2/v3/v4/v5，got versions=%d max=%d", versions, maxVersion)
 	}
 	for _, table := range []string{
 		"learning_targets", "activities", "activity_items", "attempts", "target_evidence",

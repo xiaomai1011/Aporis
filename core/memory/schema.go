@@ -101,6 +101,8 @@ func (s *Store) migrate() error {
 		{version: 1, apply: migrateV1},
 		{version: 2, apply: migrateV2},
 		{version: 3, apply: migrateV3},
+		{version: 4, apply: migrateV4},
+		{version: 5, apply: migrateV5},
 	}
 	for _, migration := range migrations {
 		if applied[migration.version] {
@@ -444,6 +446,121 @@ func migrateV3(tx *sql.Tx) error {
 		}
 		if _, err := tx.Exec(col.ddl); err != nil {
 			return fmt.Errorf("扩展 weaknesses.%s 失败: %w", col.name, err)
+		}
+	}
+	return nil
+}
+
+func migrateV4(tx *sql.Tx) error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS managed_files (
+			id TEXT PRIMARY KEY,
+			content_hash TEXT NOT NULL UNIQUE,
+			orig_name TEXT NOT NULL DEFAULT '',
+			stored_path TEXT NOT NULL DEFAULT '',
+			mime_type TEXT NOT NULL DEFAULT '',
+			page_count INTEGER NOT NULL DEFAULT 0,
+			byte_size INTEGER NOT NULL DEFAULT 0,
+			source_id TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL);`,
+		`CREATE INDEX IF NOT EXISTS idx_managed_files_source_id ON managed_files(source_id);`,
+
+		`CREATE TABLE IF NOT EXISTS study_sessions (
+			id TEXT PRIMARY KEY,
+			title TEXT NOT NULL DEFAULT '',
+			folder TEXT NOT NULL DEFAULT '',
+			active_file_id TEXT NOT NULL DEFAULT '',
+			last_page INTEGER NOT NULL DEFAULT 1,
+			handout_json TEXT NOT NULL DEFAULT '{}',
+			archived INTEGER NOT NULL DEFAULT 0,
+			legacy_session_id TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL);`,
+		`CREATE INDEX IF NOT EXISTS idx_study_sessions_updated_at ON study_sessions(updated_at DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_study_sessions_archived_updated ON study_sessions(archived, updated_at DESC);`,
+
+		`CREATE TABLE IF NOT EXISTS session_files (
+			session_id TEXT NOT NULL REFERENCES study_sessions(id) ON DELETE CASCADE,
+			file_id TEXT NOT NULL REFERENCES managed_files(id) ON DELETE CASCADE,
+			role TEXT NOT NULL DEFAULT 'primary',
+			attached_at TEXT NOT NULL,
+			PRIMARY KEY (session_id, file_id));`,
+		`CREATE INDEX IF NOT EXISTS idx_session_files_file_id ON session_files(file_id);`,
+
+		`CREATE TABLE IF NOT EXISTS session_messages (
+			id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL REFERENCES study_sessions(id) ON DELETE CASCADE,
+			seq INTEGER NOT NULL DEFAULT 0,
+			role TEXT NOT NULL DEFAULT 'user',
+			content TEXT NOT NULL DEFAULT '',
+			attachments_json TEXT NOT NULL DEFAULT '[]',
+			citations_json TEXT NOT NULL DEFAULT '[]',
+			whisper_note TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL);`,
+		`CREATE INDEX IF NOT EXISTS idx_session_messages_session_seq ON session_messages(session_id, seq);`,
+
+		`CREATE TABLE IF NOT EXISTS concept_cards (
+			id TEXT PRIMARY KEY,
+			canonical_name TEXT NOT NULL DEFAULT '',
+			aliases_json TEXT NOT NULL DEFAULT '[]',
+			course TEXT NOT NULL DEFAULT '',
+			core_summary TEXT NOT NULL DEFAULT '',
+			boundaries_json TEXT NOT NULL DEFAULT '[]',
+			user_insights_json TEXT NOT NULL DEFAULT '[]',
+			pitfalls_json TEXT NOT NULL DEFAULT '[]',
+			evidence_level TEXT NOT NULL DEFAULT 'touched',
+			last_verified_at TEXT NOT NULL DEFAULT '',
+			sources_json TEXT NOT NULL DEFAULT '[]',
+			markdown_path TEXT NOT NULL DEFAULT '',
+			deleted INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL);`,
+		`CREATE INDEX IF NOT EXISTS idx_concept_cards_course ON concept_cards(course);`,
+		`CREATE INDEX IF NOT EXISTS idx_concept_cards_deleted_updated ON concept_cards(deleted, updated_at DESC);`,
+
+		`CREATE TABLE IF NOT EXISTS concept_links (
+			from_card_id TEXT NOT NULL REFERENCES concept_cards(id) ON DELETE CASCADE,
+			to_card_id TEXT NOT NULL REFERENCES concept_cards(id) ON DELETE CASCADE,
+			relation_type TEXT NOT NULL DEFAULT 'related',
+			PRIMARY KEY (from_card_id, to_card_id, relation_type));`,
+		`CREATE INDEX IF NOT EXISTS idx_concept_links_to_card ON concept_links(to_card_id);`,
+
+		`CREATE VIRTUAL TABLE IF NOT EXISTS concept_fts USING fts5(
+			card_id UNINDEXED, canonical_name, aliases, course, core_summary, user_insights, pitfalls,
+			tokenize='unicode61');`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func migrateV5(tx *sql.Tx) error {
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS learner_profile (
+		id TEXT PRIMARY KEY,
+		content TEXT NOT NULL DEFAULT '',
+		updated_at TEXT NOT NULL);`); err != nil {
+		return err
+	}
+	columns, err := tableColumns(tx, "study_sessions")
+	if err != nil {
+		return err
+	}
+	alterColumns := []struct {
+		name string
+		ddl  string
+	}{
+		{name: "rolling_summary", ddl: `ALTER TABLE study_sessions ADD COLUMN rolling_summary TEXT NOT NULL DEFAULT ''`},
+		{name: "summarized_until_seq", ddl: `ALTER TABLE study_sessions ADD COLUMN summarized_until_seq INTEGER NOT NULL DEFAULT 0`},
+	}
+	for _, col := range alterColumns {
+		if columns[col.name] {
+			continue
+		}
+		if _, err := tx.Exec(col.ddl); err != nil {
+			return fmt.Errorf("扩展 study_sessions.%s 失败: %w", col.name, err)
 		}
 	}
 	return nil

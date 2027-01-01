@@ -72,6 +72,25 @@ func TestContentPartsAndMessages(t *testing.T) {
 	}
 }
 
+func TestToolMessageConstructorsAndCapabilities(t *testing.T) {
+	if RoleTool != "tool" {
+		t.Fatalf("RoleTool = %q, want tool", RoleTool)
+	}
+	call := ToolCall{ID: "call_1", Name: "lookup", Arguments: `{"q":"x"}`}
+	assistant := AssistantToolCallsMessage("thinking", []ToolCall{call})
+	if assistant.Role != RoleAssistant || assistant.Content != "thinking" || len(assistant.ToolCalls) != 1 || assistant.ToolCalls[0] != call {
+		t.Fatalf("unexpected assistant tool call message: %+v", assistant)
+	}
+	result := ToolResultMessage("call_1", "lookup", `{"ok":true}`)
+	if result.Role != RoleTool || result.ToolCallID != "call_1" || result.Name != "lookup" || result.Content != `{"ok":true}` {
+		t.Fatalf("unexpected tool result message: %+v", result)
+	}
+	c := newClient(t, Config{Provider: ProviderOpenAI, Model: "gpt-4o-mini"})
+	if !c.Capabilities().Tools {
+		t.Fatal("OpenAIClient should advertise tool calling support")
+	}
+}
+
 func TestChatSuccessAndHeaders(t *testing.T) {
 	var gotPath, gotAuth, gotContentType string
 	var gotBody map[string]any
@@ -161,6 +180,184 @@ func TestChatTemperatureZeroAndJSONMode(t *testing.T) {
 	}
 	if !strings.Contains(s, `"max_tokens":128`) || !strings.Contains(s, `"stop":["END"]`) {
 		t.Fatalf("max_tokens/stop missing: %s", s)
+	}
+}
+
+func TestChatToolCallingRoundTrip(t *testing.T) {
+	var rawRequest []byte
+	done := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		rawRequest, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"model":"gpt-4o-mini","choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_weather_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":28}}`)
+	}))
+	defer srv.Close()
+
+	c := newClient(t, Config{Provider: ProviderOpenAI, BaseURL: srv.URL + "/v1", APIKey: "k", Model: "gpt-4o-mini"})
+	tools := []ToolDefinition{{
+		Name:        "get_weather",
+		Description: "Get current weather",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"city": map[string]any{"type": "string"},
+			},
+			"required": []string{"city"},
+		},
+	}}
+	wantCall := ToolCall{ID: "call_weather_1", Name: "get_weather", Arguments: `{"city":"Paris"}`}
+	resp, err := c.Chat(context.Background(), Request{
+		Messages: []Message{
+			UserMessage("What is the weather in Paris?"),
+			AssistantToolCallsMessage("", []ToolCall{wantCall}),
+			ToolResultMessage("call_weather_1", "get_weather", `{"temperature_c":21}`),
+		},
+		Tools:      tools,
+		ToolChoice: "auto",
+	})
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	<-done
+
+	var body struct {
+		Tools []struct {
+			Type     string `json:"type"`
+			Function struct {
+				Name        string         `json:"name"`
+				Description string         `json:"description"`
+				Parameters  map[string]any `json:"parameters"`
+			} `json:"function"`
+		} `json:"tools"`
+		ToolChoice string `json:"tool_choice"`
+		Messages   []struct {
+			Role      string `json:"role"`
+			Content   string `json:"content"`
+			ToolCalls []struct {
+				ID       string `json:"id"`
+				Type     string `json:"type"`
+				Function struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
+			ToolCallID string `json:"tool_call_id"`
+			Name       string `json:"name"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(rawRequest, &body); err != nil {
+		t.Fatalf("decode request: %v\n%s", err, rawRequest)
+	}
+	if len(body.Tools) != 1 || body.Tools[0].Type != "function" || body.Tools[0].Function.Name != "get_weather" ||
+		body.Tools[0].Function.Description != "Get current weather" || body.Tools[0].Function.Parameters["type"] != "object" {
+		t.Fatalf("unexpected tools payload: %+v", body.Tools)
+	}
+	if body.ToolChoice != "auto" {
+		t.Fatalf("tool_choice = %q, want auto", body.ToolChoice)
+	}
+	if len(body.Messages) != 3 {
+		t.Fatalf("messages len = %d, want 3: %s", len(body.Messages), rawRequest)
+	}
+	if body.Messages[0].Role != RoleUser || body.Messages[0].Content != "What is the weather in Paris?" {
+		t.Fatalf("unexpected user message: %+v", body.Messages[0])
+	}
+	assistant := body.Messages[1]
+	if assistant.Role != RoleAssistant || len(assistant.ToolCalls) != 1 {
+		t.Fatalf("unexpected assistant message: %+v", assistant)
+	}
+	gotCall := assistant.ToolCalls[0]
+	if gotCall.ID != wantCall.ID || gotCall.Type != "function" || gotCall.Function.Name != wantCall.Name || gotCall.Function.Arguments != wantCall.Arguments {
+		t.Fatalf("unexpected assistant tool call: %+v", gotCall)
+	}
+	toolResult := body.Messages[2]
+	if toolResult.Role != RoleTool || toolResult.Content != `{"temperature_c":21}` || toolResult.ToolCallID != wantCall.ID || toolResult.Name != wantCall.Name {
+		t.Fatalf("unexpected tool result message: %+v", toolResult)
+	}
+
+	var rawBody struct {
+		Messages []map[string]json.RawMessage `json:"messages"`
+	}
+	if err := json.Unmarshal(rawRequest, &rawBody); err != nil {
+		t.Fatalf("decode raw messages: %v", err)
+	}
+	if _, ok := rawBody.Messages[0]["tool_calls"]; ok {
+		t.Fatalf("user message must omit tool_calls: %s", rawRequest)
+	}
+	if _, ok := rawBody.Messages[1]["tool_call_id"]; ok {
+		t.Fatalf("assistant message must omit tool_call_id: %s", rawRequest)
+	}
+	if _, ok := rawBody.Messages[1]["name"]; ok {
+		t.Fatalf("assistant message must omit name: %s", rawRequest)
+	}
+	if _, ok := rawBody.Messages[2]["tool_calls"]; ok {
+		t.Fatalf("tool result message must omit tool_calls: %s", rawRequest)
+	}
+
+	if resp.FinishReason != "tool_calls" || resp.Usage.TotalTokens != 28 {
+		t.Fatalf("unexpected response metadata: %+v", resp)
+	}
+	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0] != wantCall {
+		t.Fatalf("unexpected decoded tool calls: %+v", resp.ToolCalls)
+	}
+
+	raw, err := c.buildPayload(Request{
+		Messages: []Message{UserMessage("hi")},
+		Tools:    []ToolDefinition{{Name: "ping", Description: "Ping", Parameters: map[string]any{"type": "object"}}},
+	}, "gpt-4o-mini", false)
+	if err != nil {
+		t.Fatalf("buildPayload: %v", err)
+	}
+	var payloadFields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &payloadFields); err != nil {
+		t.Fatalf("decode payload fields: %v", err)
+	}
+	if _, ok := payloadFields["tool_choice"]; ok {
+		t.Fatalf("empty tool_choice should be omitted: %s", raw)
+	}
+}
+
+func TestNoToolsRequestOmitsToolsFields(t *testing.T) {
+	var rawBodies [][]byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		rawBodies = append(rawBodies, raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	defer srv.Close()
+
+	c := newClient(t, Config{Provider: ProviderOpenAI, BaseURL: srv.URL + "/v1", APIKey: "k", Model: "gpt-4o-mini"})
+	if _, err := c.Chat(context.Background(), Request{Messages: []Message{SystemMessage("sys"), UserMessage("hi")}}); err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if _, err := c.StreamChat(context.Background(), Request{
+		Messages:   []Message{UserMessage("hi")},
+		ToolChoice: "auto",
+	}, nil); err != nil {
+		t.Fatalf("StreamChat: %v", err)
+	}
+	want := []string{
+		`{"model":"gpt-4o-mini","messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}]}`,
+		`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+	}
+	if len(rawBodies) != len(want) {
+		t.Fatalf("requests = %d, want %d", len(rawBodies), len(want))
+	}
+	for i, raw := range rawBodies {
+		if string(raw) != want[i] {
+			t.Fatalf("request %d body = %s, want %s", i, raw, want[i])
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatalf("decode request %d: %v", i, err)
+		}
+		if _, ok := fields["tools"]; ok {
+			t.Fatalf("request %d must omit tools: %s", i, raw)
+		}
+		if _, ok := fields["tool_choice"]; ok {
+			t.Fatalf("request %d must omit tool_choice: %s", i, raw)
+		}
 	}
 }
 
@@ -503,6 +700,161 @@ func TestSSEStreamingChineseAndUsage(t *testing.T) {
 	}
 }
 
+func TestSSEToolCallsAccumulation(t *testing.T) {
+	chunks := []map[string]any{
+		{
+			"model": "gpt-4o",
+			"choices": []map[string]any{{
+				"delta": map[string]any{
+					"role": "assistant",
+					"tool_calls": []map[string]any{{
+						"index": 0,
+						"id":    "call_",
+						"type":  "function",
+						"function": map[string]any{
+							"name":      "get_",
+							"arguments": `{"city":`,
+						},
+					}},
+				},
+				"finish_reason": nil,
+			}},
+		},
+		{
+			"choices": []map[string]any{{
+				"delta": map[string]any{
+					"tool_calls": []map[string]any{{
+						"index": 1,
+						"id":    "call_2",
+						"type":  "function",
+						"function": map[string]any{
+							"name":      "lookup",
+							"arguments": `{"q":`,
+						},
+					}},
+				},
+				"finish_reason": nil,
+			}},
+		},
+		{
+			"choices": []map[string]any{{
+				"delta": map[string]any{
+					"tool_calls": []map[string]any{{
+						"index": 0,
+						"id":    "1",
+						"function": map[string]any{
+							"name":      "weather",
+							"arguments": `"Paris"}`,
+						},
+					}},
+				},
+				"finish_reason": nil,
+			}},
+		},
+		{
+			"choices": []map[string]any{{
+				"delta": map[string]any{
+					"tool_calls": []map[string]any{{
+						"index": 1,
+						"function": map[string]any{
+							"arguments": `"x"}`,
+						},
+					}},
+				},
+				"finish_reason": nil,
+			}},
+		},
+		{
+			"choices": []map[string]any{{
+				"delta":         map[string]any{},
+				"finish_reason": "tool_calls",
+			}},
+			"usage": map[string]any{
+				"prompt_tokens":     10,
+				"completion_tokens": 6,
+				"total_tokens":      16,
+			},
+		},
+	}
+	var sse strings.Builder
+	for _, chunk := range chunks {
+		raw, err := json.Marshal(chunk)
+		if err != nil {
+			t.Fatalf("marshal chunk: %v", err)
+		}
+		sse.WriteString("data: ")
+		sse.Write(raw)
+		sse.WriteString("\n\n")
+	}
+	sse.WriteString("data: [DONE]\n\n")
+
+	var gotBody struct {
+		Stream     bool   `json:"stream"`
+		ToolChoice string `json:"tool_choice"`
+		Tools      []struct {
+			Type     string `json:"type"`
+			Function struct {
+				Name string `json:"name"`
+			} `json:"function"`
+		} `json:"tools"`
+	}
+	done := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		raw, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(raw, &gotBody); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sse.String())
+	}))
+	defer srv.Close()
+
+	c := newClient(t, Config{Provider: ProviderOpenAI, BaseURL: srv.URL + "/v1", APIKey: "k", Model: "gpt-4o"})
+	var finishReason string
+	var doneSeen bool
+	resp, err := c.StreamChat(context.Background(), Request{
+		Messages: []Message{UserMessage("weather and lookup")},
+		Tools: []ToolDefinition{{
+			Name:        "get_weather",
+			Description: "Get current weather",
+			Parameters:  map[string]any{"type": "object"},
+		}},
+		ToolChoice: "required",
+	}, func(ch StreamChunk) error {
+		if ch.FinishReason != "" {
+			finishReason = ch.FinishReason
+		}
+		if ch.Done {
+			doneSeen = true
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamChat: %v", err)
+	}
+	<-done
+
+	if !gotBody.Stream || gotBody.ToolChoice != "required" || len(gotBody.Tools) != 1 || gotBody.Tools[0].Type != "function" || gotBody.Tools[0].Function.Name != "get_weather" {
+		t.Fatalf("unexpected streaming tool request: %+v", gotBody)
+	}
+	wantCalls := []ToolCall{
+		{ID: "call_1", Name: "get_weather", Arguments: `{"city":"Paris"}`},
+		{ID: "call_2", Name: "lookup", Arguments: `{"q":"x"}`},
+	}
+	if len(resp.ToolCalls) != len(wantCalls) {
+		t.Fatalf("tool calls len = %d, want %d: %+v", len(resp.ToolCalls), len(wantCalls), resp.ToolCalls)
+	}
+	for i, want := range wantCalls {
+		if resp.ToolCalls[i] != want {
+			t.Fatalf("tool call %d = %+v, want %+v", i, resp.ToolCalls[i], want)
+		}
+	}
+	if resp.FinishReason != "tool_calls" || finishReason != "tool_calls" || !doneSeen || resp.Usage.TotalTokens != 16 {
+		t.Fatalf("unexpected streaming metadata: resp=%+v finish=%q done=%v", resp, finishReason, doneSeen)
+	}
+}
+
 func TestSSELongLine(t *testing.T) {
 	long := strings.Repeat("长", 50000) // ~150KB UTF-8, exceeds default 64KB scanner buffer
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -668,6 +1020,56 @@ func TestMockProviderQueueAndReset(t *testing.T) {
 	hr, err := h.Chat(context.Background(), Request{Model: "x", Messages: []Message{UserMessage("你好")}})
 	if err != nil || hr.Content != "来自 handler:你好" || hr.Model != "x" || hr.FinishReason != "stop" {
 		t.Fatalf("handler response: %+v, %v", hr, err)
+	}
+}
+
+func TestMockProviderToolCalls(t *testing.T) {
+	want := []ToolCall{
+		{ID: "call_1", Name: "get_weather", Arguments: `{"city":"Paris"}`},
+		{ID: "call_2", Name: "lookup", Arguments: `{"q":"x"}`},
+	}
+	p := &MockProvider{
+		Caps: Capabilities{Streaming: true, Tools: true},
+		Replies: []MockReply{
+			{
+				Content:      "calling tools",
+				FinishReason: "tool_calls",
+				ToolCalls:    want,
+				Usage:        Usage{TotalTokens: 12},
+			},
+			{
+				Content:      "streaming tools",
+				FinishReason: "tool_calls",
+				ToolCalls:    want,
+			},
+		},
+	}
+	if !p.Capabilities().Tools {
+		t.Fatal("MockProvider should expose configured Tools capability")
+	}
+	resp, err := p.Chat(context.Background(), Request{Model: "m", Messages: []Message{UserMessage("hi")}})
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if resp.Content != "calling tools" || resp.FinishReason != "tool_calls" || len(resp.ToolCalls) != len(want) {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+	for i := range want {
+		if resp.ToolCalls[i] != want[i] {
+			t.Fatalf("tool call %d = %+v, want %+v", i, resp.ToolCalls[i], want[i])
+		}
+	}
+	streamResp, err := p.StreamChat(context.Background(), Request{Model: "m", Messages: []Message{UserMessage("again")}}, func(StreamChunk) error { return nil })
+	if err != nil {
+		t.Fatalf("StreamChat: %v", err)
+	}
+	if len(streamResp.ToolCalls) != len(want) {
+		t.Fatalf("stream response ToolCalls = %+v, want %+v", streamResp.ToolCalls, want)
+	}
+	for i := range want {
+		if streamResp.ToolCalls[i] != want[i] {
+			t.Fatalf("stream tool call %d = %+v, want %+v", i, streamResp.ToolCalls[i], want[i])
+		}
 	}
 }
 

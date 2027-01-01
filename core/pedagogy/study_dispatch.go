@@ -52,8 +52,6 @@ func (t *Tutor) runStudyCode(ctx context.Context, plan StudyPlan, result FollowU
 }
 
 func studyCodeWantsExplain(question string) bool {
-	// Code and comments are data to run locally, never a request for a model
-	// explanation. Only prose outside a fenced snippet may ask to explain.
 	prose := question
 	if start := strings.Index(prose, "```"); start >= 0 {
 		rest := prose[start+3:]
@@ -64,10 +62,17 @@ func studyCodeWantsExplain(question string) bool {
 		}
 	}
 	lower := strings.ToLower(prose)
-	if studyExpHasAny(lower, []string{"不要解释", "不用解释", "无需解释", "别解释", "不要说明"}) {
-		return false
+	for _, neg := range []string{"不要解释", "不用解释", "无需解释", "别解释", "不要说明"} {
+		if strings.Contains(lower, neg) {
+			return false
+		}
 	}
-	return studyExpHasAny(lower, []string{"解释", "讲解", "说明", "为什么", "什么意思", "含义"})
+	for _, ask := range []string{"解释", "讲解", "说明", "为什么", "什么意思", "含义"} {
+		if strings.Contains(lower, ask) {
+			return true
+		}
+	}
+	return false
 }
 
 func studyCodeExplainMessages(code, out, question string) []llm.Message {
@@ -99,37 +104,9 @@ func codeOutput(out string) string {
 	return fmt.Sprintf("%stext\n%s\n%s", fence, out, fence)
 }
 
-// The model can choose a preset, never construct executable code or network
-// arguments. Model choices stay within the topic and the student's constraints.
-func studyEvidence(p StudyPlan, question, previous string) string {
-	switch p.Tool {
-	case studyPlanToolWine:
-		if p.ModelSelected || !studyPlanHasAny(strings.ToLower(question), "wine", "红酒", "葡萄酒") {
-			question = "运行 Wine KNN 标准化对比实验。" + question
-		}
-		if evidence := WineExperimentSelected(question, previous); evidence != "" {
-			return evidence
-		}
-		return "未运行。请明确数据、算法和要比较的指标，例如跑 Wine 的 KNN 标准化实验。"
-	case studyPlanToolDemo:
-		if p.ModelSelected {
-			question = "运行 KNN 标准化对比实验。" + question
-		}
-		return StudyExperiment(question)
-	case studyPlanToolCalculate:
+func studyEvidence(p StudyPlan, question, _ string) string {
+	if p.Tool == studyPlanToolCalculate {
 		return LearningToolEvidence(question)
 	}
 	return ""
-}
-
-func wineSkipReason(evidence string) string {
-	prefix := wineSkipPrefix + "："
-	if !strings.HasPrefix(evidence, prefix) {
-		return ""
-	}
-	rest := strings.TrimPrefix(evidence, prefix)
-	if i := strings.Index(rest, "。未执行计算"); i >= 0 {
-		rest = rest[:i]
-	}
-	return strings.TrimSpace(rest)
 }

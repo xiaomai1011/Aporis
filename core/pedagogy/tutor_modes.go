@@ -491,9 +491,6 @@ func (t *Tutor) FollowUpAsk(ctx context.Context, req FollowUpAskRequest) (Follow
 		if plan.Tool == studyPlanToolCode {
 			return t.runStudyCode(ctx, plan, result, question, req.OnChunk)
 		}
-		if plan.Tool == studyPlanToolLesson && wineHasReusablePrevious(req.PreviousExperiment) && WineContinuationCue(question) {
-			plan = StudyPlan{Tool: studyPlanToolWine}
-		}
 		pq := grounding.AnalyzePublicQuery(question)
 		switch {
 		case pq.Refused:
@@ -726,29 +723,8 @@ func (t *Tutor) FollowUpAsk(ctx context.Context, req FollowUpAskRequest) (Follow
 	if req.SearchUnavailable {
 		result.Reply += noSearchNote
 	}
-	if study && toolEvidenceOK && (plan.Tool == studyPlanToolWine || plan.Tool == studyPlanToolDemo) {
-		result.Experiment = toolEvidence
-		if strings.Contains(result.Reply, toolEvidence) {
-			// Offline provider echoes the measurement. Keep the full report in the expandable panel.
-			lines := strings.Split(toolEvidence, "\n")
-			var parts []string
-			for _, line := range lines {
-				if strings.HasPrefix(line, "未标准化：") || strings.HasPrefix(line, "标准化后：") || strings.HasPrefix(line, "对比：") || strings.HasPrefix(line, "训练集均值标准化（") {
-					parts = append(parts, line)
-				}
-			}
-			if len(parts) > 0 {
-				result.Reply = strings.Replace(result.Reply, toolEvidence, strings.Join(parts, "\n\n"), 1)
-			}
-		}
-	} else if study && toolEvidenceOK && !strings.Contains(result.Reply, toolEvidence) {
+	if study && toolEvidenceOK && !strings.Contains(result.Reply, toolEvidence) {
 		result.Reply += "\n\n【本地工具核验】" + toolEvidence
-	} else if study && !toolEvidenceOK && (plan.Tool == studyPlanToolWine || plan.Tool == studyPlanToolDemo) && toolEvidence != "" {
-		result.Experiment = toolEvidence
-		reason := wineSkipReason(toolEvidence)
-		if !strings.Contains(result.Reply, "未运行") || (reason != "" && !strings.Contains(result.Reply, reason)) {
-			result.Reply += "\n\n【本地工具核验】" + toolEvidence
-		}
 	}
 	result.OffTopic = offTopic
 	if item != nil && activity != nil && relevant {

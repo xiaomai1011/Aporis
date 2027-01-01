@@ -1,6 +1,23 @@
 # 架构与目录说明
 
-桌面端和命令行共用纯 Go 内核。截至 2026-12-25（RC3），学习工作台以自由对话为默认入口，按会话、目标和活动状态分流普通学习、练习/整卷活动与遗留传统问答入口。单次流式拆笔记、事件溯源学习笔记、同课程多资料归组与词面召回（`CourseDigest`）、本地分段归档缓存（`study_archive_cache`）、受限 Starlark 独立进程沙箱、内置 UCI Wine 与本地计算工具均已落地；统一 Agent 结构化调度层（M4）与按模型剩余窗口动态触发的语义压缩仍在演进规划中。产品要求见[产品方案](product.md)，实测账本见[验收清单](tutor_acceptance.md)。
+桌面端和命令行共用纯 Go 内核。截至 2027-01-02（**v2 雏形归档**），Aporis v2 实验性地重构为双一级空间（**书桌 / 知识库**）、单常驻 WebView Studio（内嵌离线 PDF.js + KaTeX）、SQLite Schema v5（托管原件 + 粗会话与滚动前情备忘 + 原子概念卡 FTS5 + 学习小档案 + Obsidian Markdown 镜像）与 6 能力结构化调度（零新增中文意图正则，已清除 Wine 硬编码与旧版 9 视图代码）。完整构思草稿见 [v2 蓝图](v2_blueprint.md)，过程测试见 [测试记录](tutor_acceptance.md)。
+
+## v2 核心新增与演进模块
+
+| 模块 | 主要文件或接口 | 职责 |
+| --- | --- | --- |
+| [`desktop/ui_system`](../desktop/ui_system/) | `tokens.json`、`tokens.go`、`icons.go`、`components.go`、`math_render.go` | 银霜浅色 / 曜石暗色极简黑曜设计 Token（原生 UI 与 WebView 共享）、Sunbeam Flat/Raised/Well 同心圆角组件、1.35px 单色矢量图标与缓存式原生 LaTeX 渲染。 |
+| [`desktop/studio`](../desktop/studio/) | `server.go`、`bridge.go`、`assets/index.html`、`studio.css`、`studio.js`、`assets/vendor/` | 本地 `127.0.0.1` 随机端口令牌回环服务 + 离线内嵌 PDF.js/KaTeX + `mygo.Bind`/`Event.EmitPage` 双向桥（页码感知、划词、公式取景框选、书脊刻度、悬停光丝、毛玻璃检验帘幕、动态讲义与 3 套受控交互组件）。 |
+| [`desktop`](../desktop/) | `main.go`、`v2_controller.go`、`v2_shell.go`、`v2_empty.go`、`v2_desk.go`、`v2_library.go`、`v2_settings.go` | 纯 MyGo 原生双空间壳层、单常驻 `studioWV` 生命周期管理、粗会话与细知识库控制、`Ctrl+\` 沉浸书房、`/` 指令浮层与无声落墨微交互。 |
+| [`core/ingest`](../core/ingest/) | `managed.go` | 导入时按内容 SHA-256 原子拷贝托管原件至本地 `sources/`，原文件移动或删除不影响后续预览。 |
+| [`core/memory`](../core/memory/) | `schema.go`（v5）、`v2_types.go`、`v2_store.go`、`obsidian_sync.go` | Schema v5 向后兼容迁移（`managed_files`、`study_sessions` 含滚动前情备忘与水位、`session_files`、`session_messages`、`concept_cards`、`concept_links`、`concept_fts`、`learner_profile`）、中文二元切词模糊召回与 Obsidian YAML frontmatter + `[[双链]]` 原子镜像。 |
+| [`core/llm`](../core/llm/) | `types.go`、`openai.go`、`mock.go` | 向后兼容扩展 OpenAI 非流式与 SSE 流式 Function Calling 工具调用支持。 |
+| [`core/pedagogy`](../core/pedagogy/) | `v2_tools.go`、`v2_agent.go`、`v2_memory.go`、`concept_distiller.go`、`v2_quiz.go` | 6 能力结构化调度（`read_material / search_knowledge / web_verify / update_handout / run_sandbox / start_quiz`，弱模型 JSON 回退、整库脱敏防线）、后台 0 体感滚动前情备忘压缩与缓存友好上下文拼接（含 `agent.md`、学习小档案、讲义进度与 1 跳双链召回）、并发安全后台概念提炼（跳过纯确认闲聊）与复用 `core/guardrail` 的按需「考考我」。 |
+| [`core/engine`](../core/engine/) | `v2_facade.go` | v2 统一门面：托管导入、粗会话、结构化对话、静默提炼、按需检验与知识库同步。 |
+
+---
+
+## v1 保留底座与核心机制（持续复用）
 
 ## 从一次学习操作找到代码
 
